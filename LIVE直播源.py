@@ -73,7 +73,7 @@ except Exception:                            # 托盘是可选功能，拿不到
 
 APP_NAME = "LIVE直播源"
 AUTHOR = "海风（kele551）"
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 REPO_URL = "https://github.com/kele551/LiveIPTV"
 
 # 升级包验签公钥（Ed25519，32 字节十六进制）；对应私钥离线保管，不随仓库分发。
@@ -144,7 +144,19 @@ except Exception:                               # noqa: BLE001
             return False
         @staticmethod
         def status():
-            return {'ok': None, 'msg': 'report module unavailable', 'ts': 0}
+            return {'ok': None, 'msg': 'report module unavailable', 'ts': 0, '队列': 0}
+        @staticmethod
+        def preview():
+            return {}
+        @staticmethod
+        def install(*a, **k):
+            return False
+        @staticmethod
+        def breadcrumb(*a, **k):
+            return None
+        @staticmethod
+        def shutdown():
+            return None
     _report = _ReportStub()
 
 
@@ -4281,6 +4293,10 @@ class Updater:
                             if res is True:
                                 self.state["self_update_msg"] = "已更新到新版本并重启"
                                 log("程序已自更新，退出旧进程以让新版本接管")
+                                try:
+                                    _report.shutdown()
+                                except Exception:
+                                    pass
                                 os._exit(0)
                             elif isinstance(res, dict):
                                 self.state["self_update_msg"] = res.get("msg", "")
@@ -6991,7 +7007,8 @@ class Handler(BaseHTTPRequestHandler):
                                "verdict": dg["verdict"],
                                "errors": errors, "tail": tail,
                                "错误上报": {"已开启": _report.enabled(str(BASE), str(BASE)),
-                                          "状态": _report.status()}})
+                                          "状态": _report.status(),
+                                          "预览": _report.preview()}})
         if path == "/api/selfcheck":
             info = check_self_update(self.cfg, force=True)
             return self._json({"current": VERSION,
@@ -7131,6 +7148,7 @@ class Handler(BaseHTTPRequestHandler):
             # v1.4.3 修: 页面按钮一直是 POST, 这段代码以前只在 do_GET 里 —— 按钮从来没通过
             return self._api_selfupdate()
         if path == "/api/update":
+            _report.breadcrumb('update:manual')
             if self.updater.state["updating"]:
                 return self._json({"ok": False, "msg": "更新已在进行中"})
             threading.Thread(target=self.updater.run_once, daemon=True).start()
@@ -7347,6 +7365,10 @@ def request_quit():
         try:
             if _SERVER is not None:
                 _SERVER.shutdown()
+        except Exception:
+            pass
+        try:
+            _report.shutdown()
         except Exception:
             pass
         time.sleep(0.15)
@@ -7981,6 +8003,11 @@ def main():
     Handler.updater = up
     Handler.cfg = cfg
     Handler.argv = up.argv
+    try:
+        _report.install(str(BASE), str(BASE), version=VERSION, build_id=VERSION,
+                        provider='live-iptv', role='main')
+    except Exception:                              # noqa: BLE001
+        pass
     httpd = None
     for p in range(cfg["port"], cfg["port"] + 10):
         try:

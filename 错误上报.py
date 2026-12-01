@@ -1,24 +1,36 @@
 # -*- coding: utf-8 -*-
-"""可选错误上报——脱敏后 POST 到共享错误库，默认开启、用户可一键关闭。
+"""可选错误上报 v2——脱敏后 POST 到共享错误库，默认开启、用户可一键关闭。
 
-设计红线：
-  1. 默认开启：包内内置 Supabase 公共地址 + publishable key（设计上可公开，
-     配合 RLS 只允许 INSERT、不可 SELECT/UPDATE/DELETE），让真实错误能发回来。
-  2. 用户可关：在运行目录放 错误上报.local.json 并设 "启用": false 即关闭；
-     也可填自己的 supabase_url / anon_key 覆盖内置配置。
-  3. 最小字段白名单：只发 错误类型 / 栈尾(过正则) / 版本 / build id / provider /
-     天级时间 / 匿名 report_id。绝不外发 URL、token、IP、本地路径、频道名、片名、邮箱、错误原文。
-  4. 端点无管理凭据：只带 publishable key；PAT / service_role / secret 绝不进客户端。
-  5. 上报失败不影响主程序：全程 try/except + 超时，失败静默，绝不抛给业务链路。
+v2 在 v1（9 字段白名单）基础上补齐开源社区通行做法：
+  1. 指纹分组：fingerprint = 归一化栈帧函数名链 + 异常类型 + 归一化事件名，
+     同一根因归一个指纹（Sentry Issue Grouping 的同款思路）。
+  2. 跨进程崩溃兜底：sys.excepthook / threading.excepthook / 运行标记，
+     上次非正常退出 → 下次启动补发一条 kind=crash。
+  3. 离线队列：发送失败进本地 JSONL，按 1/5/30/120/600 秒退避重发，上限 50 条。
+  4. 远端总开关：error_report_switch 表（公开只读）写 enabled=false 即全量停发。
+  5. 会话心跳：每次运行一条 kind=session 记录，用来算"无错误会话率"。
+  6. 面包屑：最近 20 个动作码（换台/起播/下载…），只存枚举码，不含片名 URL。
+  7. 分级限频：同指纹 60 秒 1 条 + 全局每分钟 ≤10 条，防灌爆免费层。
 
-配置文件（可选，放本机运行目录，不进 git）：错误上报.local.json
-  {"启用": false}                      ← 关闭上报
-  {"启用": true, "supabase_url": "...", "anon_key": "...", "项目名": "xxx"}  ← 自填覆盖
+设计红线（与 v1 一致）：
+  * 只发白名单字段，`_scrub()` 先过正则：URL / 本地路径 / IP / 邮箱 / token 一律占位。
+  * 端点无管理凭据：只带 publishable key；PAT / service_role / secret 绝不进客户端。
+  * 失败静默：任何异常都吞掉，只更新本机状态，绝不影响业务链路。
+  * 兼容旧库：若服务端还没有 v2 新列（返回 PGRST204 / column ... does not exist），
+    自动降级为 9 字段发送并把能力记在本机，24 小时后再探一次；不会因此丢上报。
+
+配置文件（可选，放本机运行目录或数据目录，不进 git）：错误上报.local.json
+  {"启用": false}                                      ← 关闭上报
+  {"启用": true, "supabase_url": "...", "anon_key": "..."}  ← 自填覆盖
 """
+import atexit
 import hashlib
 import json
 import os
+import platform
+import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -27,11 +39,14 @@ import uuid
 _BUILTIN_URL = 'https://llemyzdbfxwzpnmwviwy.supabase.co'
 _BUILTIN_KEY = 'sb_publishable_tuepS2QT3eMYlKPq1KRWvg_uBv925I2'
 _TABLE = 'errors'
+_SWITCH_TABLE = 'error_report_switch'
 _PROJECT = 'live-iptv'          # 各项目复制后只改这一行
 
 # 只发这些字段（白名单）；任何其它字段一律丢弃
-_FIELDS = ('project', 'report_id', 'event', 'exc_type', 'stack_tail',
-           'version', 'build_id', 'provider', 'day')
+_FIELDS_V1 = ('project', 'report_id', 'event', 'exc_type', 'stack_tail',
+              'version', 'build_id', 'provider', 'day')
+_FIELDS_V2 = _FIELDS_V1 + ('fingerprint', 'kind', 'severity', 'session_id',
+                           'os', 'arch', 'breadcrumbs')
 
 # 脱敏正则：命中即替换为占位，绝不外发原文
 _RE_URL = re.compile(r'https?://[^\s\'"<>]+', re.I)
@@ -42,19 +57,62 @@ _RE_EMAIL = re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
 _RE_TOKEN = re.compile(r'(?i)(token|key|secret|auth|bearer|password|passwd)[=: ]+[A-Za-z0-9._\-]{6,}')
 
 _CFG_NAME = '错误上报.local.json'
+_QUEUE_NAME = '上报队列-main.jsonl'
+_PREVIEW_NAME = '上报预览-main.json'
+_STATUS_NAME = '上报状态-main.json'
+_MARK_TMPL = '运行标记-%s.json'
+_CAP_NAME = '上报能力.json'
+_SWITCH_NAME = '远端开关.json'
+
+_EVENT_TTL = 60          # 同指纹 60 秒内只发一条
+_RATE_MAX = 10           # 全局每分钟最多 10 条
+_QUEUE_MAX = 50
+_BACKOFF = (1, 5, 30, 120, 600)
+_SWITCH_TTL = 6 * 3600   # 远端开关本地缓存 6 小时
+_CAP_TTL = 24 * 3600     # 旧库降级后 24 小时再探一次 v2 字段
+
 _lock = threading.Lock()
 _cfg = None
 _cfg_loaded = False
+_base = ''
+_cache_dir = ''
+_version = ''
+_build_id = ''
+_provider = ''
+_role = 'main'
+_session_id = ''
+_started_at = 0
 _last = {'ok': None, 'msg': '未初始化', 'ts': 0}
-# 限频去重：同一事件 60 秒内只上报一次；全局每分钟最多 10 条，防灌爆免费层
-_sent = {}
+_sent = {}               # fingerprint -> ts
 _rate = {'win': 0, 'n': 0}
-_EVENT_TTL = 60
-_RATE_MAX = 10
+_queue = []
+_preview = {}
+_schema_v2 = None        # None=未知; True=新库; False=旧库
+_cap_checked = 0.0
+_worker = None
+_stopping = False
+_hooks_installed = False
+_crashed = False
+_breadcrumbs = []
+_orig_excepthook = None
+_orig_thread_hook = None
+
+
+# --------------------------------------------------------------------------- 基础
+
+def _scrub(s):
+    """把任意文本里的敏感信息抹掉，再截断——发的是类型/形态，不是原文。"""
+    s = str(s or '')
+    s = _RE_TOKEN.sub(r'\g<1>=***', s)
+    s = _RE_URL.sub('[URL]', s)
+    s = _RE_WINPATH.sub('[PATH]', s)
+    s = _RE_UNIXPATH.sub('[PATH]', s)
+    s = _RE_EMAIL.sub('[EMAIL]', s)
+    s = _RE_IP.sub('[IP]', s)
+    return s[:500]
 
 
 def _config_path(base, cache_dir):
-    """优先运行目录，其次数据目录。"""
     for d in (base, cache_dir):
         if not d:
             continue
@@ -65,7 +123,8 @@ def _config_path(base, cache_dir):
 
 
 def _valid_url(url):
-    return bool(re.match(r'^https://[A-Za-z0-9.\-]+\.supabase\.co$', str(url or '').strip().rstrip('/')))
+    return bool(re.match(r'^https://[A-Za-z0-9.\-]+\.supabase\.co$',
+                         str(url or '').strip().rstrip('/')))
 
 
 def _load(base, cache_dir):
@@ -74,18 +133,17 @@ def _load(base, cache_dir):
     if _cfg_loaded:
         return _cfg
     _cfg_loaded = True
-    # 先看用户是否放了 local.json（关闭 or 自定义）
     p = _config_path(base, cache_dir)
     if p:
         try:
             with open(p, encoding='utf-8-sig') as f:
                 c = json.load(f)
-            if not c.get('启用', True):            # 用户明确关闭
+            if not c.get('启用', True):
                 _cfg = None
                 return None
             url = str(c.get('supabase_url') or '').strip().rstrip('/')
             key = str(c.get('anon_key') or '').strip()
-            if url and key and _valid_url(url):    # 用户自定义覆盖
+            if url and key and _valid_url(url):
                 _cfg = {
                     'url': url + '/rest/v1/' + str(c.get('表名') or _TABLE).strip(),
                     'key': key,
@@ -94,7 +152,6 @@ def _load(base, cache_dir):
                 return _cfg
         except Exception:
             pass
-    # 没有 local.json（或没填全）→ 用内置默认，默认开启
     _cfg = {
         'url': _BUILTIN_URL + '/rest/v1/' + _TABLE,
         'key': _BUILTIN_KEY,
@@ -103,17 +160,273 @@ def _load(base, cache_dir):
     return _cfg
 
 
-def _scrub(s):
-    """把任意文本里的敏感信息抹掉，再截断——发的是类型/形态，不是原文。"""
-    s = str(s or '')
-    s = _RE_TOKEN.sub(r'\1=***', s)
-    s = _RE_URL.sub('[URL]', s)
-    s = _RE_WINPATH.sub('[PATH]', s)
-    s = _RE_UNIXPATH.sub('[PATH]', s)
-    s = _RE_EMAIL.sub('[EMAIL]', s)
-    s = _RE_IP.sub('[IP]', s)
-    return s[:500]
+def _base_url(cfg):
+    """从 .../rest/v1/errors 推出 https://xxx.supabase.co"""
+    try:
+        return cfg['url'].split('/rest/v1/')[0]
+    except Exception:
+        return _BUILTIN_URL
 
+
+def _dir():
+    return _cache_dir or _base or ''
+
+
+def _wjson(name, obj):
+    d = _dir()
+    if not d:
+        return
+    try:
+        p = os.path.join(d, name)
+        tmp = p + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _rjson(name, default=None):
+    d = _dir()
+    if not d:
+        return default
+    try:
+        with open(os.path.join(d, name), encoding='utf-8-sig') as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+# --------------------------------------------------------------------------- 指纹
+
+_RE_FILE_IN = re.compile(r'File "([^"]+)", line (\d+), in (\S+)')
+
+
+def _fingerprint(event, exc_type, stack):
+    """同一根因给同一个指纹：只看函数名链 + 异常类型 + 归一化事件名。
+
+    路径、行号、内存地址、动态数字一律抹掉，避免同一个 bug 因换台/换片碎成一堆。
+    """
+    funcs = []
+    for _f, _ln, fn in _RE_FILE_IN.findall(stack or ''):
+        fn = re.sub(r'[<>\s]', '', fn)
+        if fn:
+            funcs.append(fn)
+    funcs = funcs[-8:]
+    ev = re.sub(r'\d+', '#', str(event or ''))
+    ev = re.sub(r'[\'"][^\'"]{0,60}[\'"]', '"#"', ev)
+    raw = '|'.join([_PROJECT, str(exc_type or ''), '>'.join(funcs), ev[:60]])
+    return hashlib.sha1(raw.encode('utf-8', 'ignore')).hexdigest()[:16]
+
+
+# --------------------------------------------------------------------------- 面包屑
+
+def breadcrumb(code, ok=True):
+    """记一个动作码，只留枚举形态（换台/起播/下载…），不含片名与 URL。"""
+    try:
+        c = re.sub(r'[^a-zA-Z0-9_.:\-]', '', str(code or ''))[:24]
+        if not c:
+            return
+        with _lock:
+            _breadcrumbs.append(c if ok else c + '!')
+            del _breadcrumbs[:-20]
+    except Exception:
+        pass
+
+
+def _breadcrumb_str():
+    with _lock:
+        return '>'.join(_breadcrumbs[-10:])[:300]
+
+
+# --------------------------------------------------------------------------- 远端开关
+
+_switch_refreshing = False
+
+
+def _switch_refresh(cfg):
+    """后台刷新远端开关，绝不阻塞启动/业务线程。"""
+    global _switch_refreshing
+    with _lock:
+        if _switch_refreshing or not cfg:
+            return
+        _switch_refreshing = True
+    try:
+        import urllib.request
+        q = '%s/rest/v1/%s?select=enabled&project=eq.%s' % (
+            _base_url(cfg), _SWITCH_TABLE, cfg['project'])
+        req = urllib.request.Request(q, headers={
+            'apikey': cfg['key'], 'Authorization': 'Bearer ' + cfg['key'],
+            'User-Agent': 'ErrorReport/2.0'})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            rows = json.loads(r.read().decode('utf-8'))
+        val = bool(rows[0].get('enabled', True)) if rows else True
+        _wjson(_SWITCH_NAME, {'ts': time.time(), 'enabled': val})
+    except Exception:
+        pass          # 网络不通/表还没建 → 沿用上次结论（没有就按开启）
+    finally:
+        with _lock:
+            _switch_refreshing = False
+
+
+def _switch_enabled(cfg):
+    """远端总开关：命中缓存直接返回；过期则后台刷新，本次沿用旧值。"""
+    if not cfg:
+        return True
+    cached = _rjson(_SWITCH_NAME, None)
+    fresh = isinstance(cached, dict) and time.time() - float(cached.get('ts') or 0) < _SWITCH_TTL
+    if not fresh:
+        try:
+            threading.Thread(target=_switch_refresh, args=(dict(cfg),), daemon=True).start()
+        except Exception:
+            pass
+    if isinstance(cached, dict):
+        return bool(cached.get('enabled', True))
+    return True
+
+
+# --------------------------------------------------------------------------- 队列
+
+def _load_queue():
+    global _queue
+    rows = _rjson(_QUEUE_NAME, None)
+    if isinstance(rows, list):
+        _queue = [x for x in rows if isinstance(x, dict) and isinstance(x.get('row'), dict)][-_QUEUE_MAX:]
+    # 队列文件是 JSON 行数组，读不出来就当空
+
+
+def _save_queue():
+    with _lock:
+        data = list(_queue)
+    _wjson(_QUEUE_NAME, data[-_QUEUE_MAX:])
+
+
+def _enqueue(row, delay=0):
+    global _queue
+    with _lock:
+        _queue.append({'row': row, 'tries': 0, 'next': time.time() + delay})
+        if len(_queue) > _QUEUE_MAX:
+            del _queue[:len(_queue) - _QUEUE_MAX]
+    _ensure_worker()
+
+
+def _send(row):
+    """发一条。返回 (ok, msg, 缺列)。缺列说明服务端还是 v1 结构。"""
+    cfg = _load(_base, _cache_dir)
+    if not cfg:
+        return False, '用户已关闭上报', False
+    body = json.dumps(row, ensure_ascii=False).encode('utf-8')
+    import urllib.request
+    import urllib.error
+    req = urllib.request.Request(
+        cfg['url'], data=body, method='POST',
+        headers={
+            'apikey': cfg['key'],
+            'Authorization': 'Bearer ' + cfg['key'],
+            'Content-Type': 'application/json',
+            'Prefer': 'return=minimal',
+            'User-Agent': 'ErrorReport/2.0',
+        })
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            code = r.getcode()
+        return 200 <= code < 300, 'HTTP %d' % code, False
+    except urllib.error.HTTPError as e:
+        detail = ''
+        try:
+            detail = e.read().decode('utf-8', 'ignore')[:300]
+        except Exception:
+            pass
+        missing = ('PGRST204' in detail) or ('column' in detail and 'does not exist' in detail)
+        return False, 'HTTP %d%s' % (e.code, ' 缺列' if missing else ''), missing
+    except Exception as e:
+        return False, '上报失败(已忽略): %s' % type(e).__name__, False
+
+
+def _worker_loop():
+    global _last
+    while not _stopping:
+        item = None
+        now = time.time()
+        with _lock:
+            for i, it in enumerate(_queue):
+                if it.get('next', 0) <= now:
+                    item = _queue.pop(i)
+                    break
+        if item is None:
+            time.sleep(0.2)
+            continue
+        # 全局限频（队列重发同样受约束，防断网后一次性灌爆）
+        win = int(now // 60)
+        with _lock:
+            if win != _rate['win']:
+                _rate.update(win=win, n=0)
+            if _rate['n'] >= _RATE_MAX:
+                _queue.append(item)
+                time.sleep(1.0)
+                continue
+            _rate['n'] += 1
+        row = item['row']
+        # 旧库降级：只留 v1 字段
+        if _schema_v2 is False:
+            row = {k: v for k, v in row.items() if k in _FIELDS_V1}
+        ok, msg, missing = _send(row)
+        if missing and _schema_v2 is not False:
+            _set_capability(False)
+            item['row'] = {k: v for k, v in item['row'].items() if k in _FIELDS_V1}
+            item['tries'] += 1
+            item['next'] = time.time() + 2
+            with _lock:
+                _queue.append(item)
+            continue
+        if ok:
+            with _lock:
+                _last = {'ok': True, 'msg': msg, 'ts': int(time.time())}
+            _wjson(_STATUS_NAME, dict(_last))
+        else:
+            item['tries'] = int(item.get('tries', 0)) + 1
+            with _lock:
+                _last = {'ok': False, 'msg': '%s 待重试' % msg, 'ts': int(time.time())}
+            _wjson(_STATUS_NAME, dict(_last))
+            if item['tries'] > len(_BACKOFF):
+                with _lock:
+                    _last = {'ok': False, 'msg': msg, 'ts': int(time.time())}
+                _wjson(_STATUS_NAME, dict(_last))
+                continue          # 超过重试上限，丢弃
+            item['next'] = time.time() + _BACKOFF[min(item['tries'] - 1, len(_BACKOFF) - 1)]
+            with _lock:
+                _queue.append(item)
+            _save_queue()
+    _save_queue()
+
+
+def _ensure_worker():
+    global _worker
+    with _lock:
+        if _worker is not None and _worker.is_alive():
+            return
+        _worker = threading.Thread(target=_worker_loop, name='ErrorReportWorker', daemon=True)
+        _worker.start()
+
+
+def _set_capability(v):
+    global _schema_v2, _cap_checked
+    _schema_v2 = v
+    _cap_checked = time.time()
+    _wjson(_CAP_NAME, {'v2': v, 'ts': _cap_checked})
+
+
+def _load_capability():
+    global _schema_v2, _cap_checked
+    d = _rjson(_CAP_NAME, None)
+    if isinstance(d, dict) and 'v2' in d:
+        _schema_v2 = bool(d.get('v2'))
+        _cap_checked = float(d.get('ts') or 0)
+        if not _schema_v2 and time.time() - _cap_checked > _CAP_TTL:
+            _schema_v2 = None      # 过期了再探一次（可能已经加了列）
+
+
+# --------------------------------------------------------------------------- 对外 API
 
 def enabled(base, cache_dir):
     """给 /api/diag 显示用：是否开启（不暴露 key）。"""
@@ -122,65 +435,290 @@ def enabled(base, cache_dir):
 
 def status():
     with _lock:
-        return dict(_last)
+        d = dict(_last)
+        d['队列'] = len(_queue)
+        d['指纹数'] = len(_sent)
+        return d
 
 
-def report(event, exc=None, base='', cache_dir='', version='', build_id='', provider=''):
+def preview():
+    """最近一条将要发送的脱敏行（本地预览，给诊断口展示）。"""
+    with _lock:
+        return dict(_preview)
+
+
+def report(event, exc=None, base='', cache_dir='', version='', build_id='',
+           provider='', kind='error', severity='error'):
     """上报一次错误。任何异常都吞掉，只更新本机状态，绝不影响调用方。"""
-    global _last
+    global _last, _base, _cache_dir, _version, _build_id, _provider, _preview
     try:
-        cfg = _load(base, cache_dir)
+        if base and not _base:
+            _base = base
+        if cache_dir and not _cache_dir:
+            _cache_dir = cache_dir
+        if version and not _version:
+            _version = version
+        if build_id and not _build_id:
+            _build_id = build_id
+        if provider and not _provider:
+            _provider = provider
+        cfg = _load(base or _base, cache_dir or _cache_dir)
         if not cfg:
             _last = {'ok': None, 'msg': '用户已关闭上报', 'ts': int(time.time())}
             return False
-        now = time.time()
-        win = int(now // 60)
-        if win != _rate['win']:
-            _rate.update(win=win, n=0)
-            _sent.clear()
-        if _rate['n'] >= _RATE_MAX or (event in _sent and now - _sent[event] < _EVENT_TTL):
-            _last = {'ok': None, 'msg': '限频跳过', 'ts': int(now)}
+        if not _switch_enabled(cfg):
+            _last = {'ok': None, 'msg': '远端已停用', 'ts': int(time.time())}
             return False
-        _rate['n'] += 1
-        _sent[event] = now
         exc_type = ''
         stack = ''
         if exc is not None:
             try:
                 exc_type = type(exc).__name__
                 import traceback
-                stack = ''.join(traceback.format_exception(type(exc), exc, getattr(exc, '__traceback__', None)))
+                stack = ''.join(traceback.format_exception(
+                    type(exc), exc, getattr(exc, '__traceback__', None)))
             except Exception:
                 exc_type = 'Exception'
+        ev = _scrub(event)[:80]
+        et = _scrub(exc_type)[:80]
+        fp = _fingerprint(event, exc_type, stack)
+        now = time.time()
+        with _lock:
+            for k in [k for k, t in _sent.items() if now - t >= _EVENT_TTL]:
+                _sent.pop(k, None)
+            if fp in _sent and now - _sent[fp] < _EVENT_TTL:
+                _last = {'ok': None, 'msg': '限频跳过', 'ts': int(now)}
+                return False
+            _sent[fp] = now
         row = {
             'project': cfg['project'],
-            'report_id': hashlib.sha256((uuid.uuid4().hex + str(time.time())).encode()).hexdigest()[:24],
-            'event': _scrub(event)[:80],
-            'exc_type': _scrub(exc_type)[:80],
+            'report_id': hashlib.sha256((uuid.uuid4().hex + str(time.time())).encode()).hexdigest(),
+            'event': ev,
+            'exc_type': et,
             'stack_tail': _scrub(stack)[-400:],
-            'version': _scrub(version)[:40],
-            'build_id': _scrub(build_id)[:60],
-            'provider': _scrub(provider)[:40],
+            'version': _scrub(_version)[:40],
+            'build_id': _scrub(_build_id)[:60],
+            'provider': _scrub(_provider)[:40],
             'day': time.strftime('%Y-%m-%d', time.gmtime()),
+            'fingerprint': fp,
+            'kind': str(kind or 'error')[:16],
+            'severity': str(severity or 'error')[:16],
+            'session_id': _session_id or '',
+            'os': {'Windows': 'windows', 'Linux': 'linux', 'Darwin': 'macos'}.get(
+                platform.system(), platform.system().lower()[:12]),
+            'arch': (platform.machine() or '').lower()[:16],
+            'breadcrumbs': _breadcrumb_str(),
         }
-        row = {k: v for k, v in row.items() if k in _FIELDS}
-        body = json.dumps(row, ensure_ascii=False).encode('utf-8')
-        import urllib.request
-        req = urllib.request.Request(
-            cfg['url'], data=body, method='POST',
-            headers={
-                'apikey': cfg['key'],
-                'Authorization': 'Bearer ' + cfg['key'],
-                'Content-Type': 'application/json',
-                'Prefer': 'return=minimal',
-                'User-Agent': 'ErrorReport/2.0',
-            })
-        with urllib.request.urlopen(req, timeout=8) as r:
-            code = r.getcode()
+        keep = _FIELDS_V1 if _schema_v2 is False else _FIELDS_V2
+        row = {k: v for k, v in row.items() if k in keep}
         with _lock:
-            _last = {'ok': 200 <= code < 300, 'msg': 'HTTP %d' % code, 'ts': int(time.time())}
+            _preview = row
+        _wjson(_PREVIEW_NAME, row)
+        _enqueue(row)
         return True
     except Exception as e:
         with _lock:
-            _last = {'ok': False, 'msg': '上报失败(已忽略): %s' % type(e).__name__, 'ts': int(time.time())}
+            _last = {'ok': False, 'msg': '上报失败(已忽略): %s' % type(e).__name__,
+                     'ts': int(time.time())}
         return False
+
+
+# --------------------------------------------------------------------------- 生命周期
+
+def install(base='', cache_dir='', version='', build_id='', provider='', role='main'):
+    """装钩子：崩溃兜底 + 会话心跳 + 队列恢复。可重复调用，只生效一次。"""
+    global _base, _cache_dir, _version, _build_id, _provider, _role
+    global _session_id, _started_at, _hooks_installed, _orig_excepthook, _orig_thread_hook
+    global _QUEUE_NAME, _PREVIEW_NAME, _STATUS_NAME
+    try:
+        if base:
+            _base = base
+        if cache_dir:
+            _cache_dir = cache_dir
+        if version:
+            _version = version
+        if build_id:
+            _build_id = build_id
+        if provider:
+            _provider = provider
+        _role = role or 'main'
+        # 同一数据目录可能有两个进程（如壁纸 GUI + 守护）：队列/预览/状态一律带角色后缀，
+        # 否则会互相覆盖、丢错误。开关与能力文件是只读缓存，可共享。
+        _QUEUE_NAME = '上报队列-%s.jsonl' % _role
+        _PREVIEW_NAME = '上报预览-%s.json' % _role
+        _STATUS_NAME = '上报状态-%s.json' % _role
+        if _hooks_installed:
+            return True
+        _hooks_installed = True
+        _started_at = time.time()
+        _session_id = hashlib.sha1(os.urandom(16)).hexdigest()[:12]
+        _load_capability()
+        _load_queue()
+        _detect_last_crash()
+        _write_marker(clean=False)
+        try:
+            import threading as _t
+            _orig_thread_hook = _t.excepthook
+            _t.excepthook = _thread_hook
+        except Exception:
+            pass
+        try:
+            _orig_excepthook = sys.excepthook
+            sys.excepthook = _excepthook
+        except Exception:
+            pass
+        try:
+            import faulthandler
+            d = _dir()
+            if d:
+                fh = open(os.path.join(d, '崩溃转储.txt'), 'a', encoding='utf-8')
+                faulthandler.enable(file=fh, all_threads=True)
+        except Exception:
+            pass
+        atexit.register(shutdown)
+        _ensure_worker()
+        if enabled(_base, _cache_dir):
+            threading.Thread(target=lambda: _switch_enabled(
+                _load(_base, _cache_dir) or {}), daemon=True).start()
+        return True
+    except Exception:
+        return False
+
+
+def _write_marker(clean):
+    d = _dir()
+    if not d:
+        return
+    _wjson(_MARK_TMPL % _role, {
+        'pid': os.getpid(), 'ts': int(time.time()), 'clean': bool(clean),
+        'version': _version, 'session': _session_id,
+        'breadcrumbs': _breadcrumb_str(),
+    })
+
+
+def _detect_last_crash():
+    """上次运行标记没被正常收尾 → 补发一条 crash，并带上当时的动作序列。"""
+    d = _rjson(_MARK_TMPL % _role, None)
+    if not isinstance(d, dict) or d.get('clean', True):
+        return
+    age = time.time() - float(d.get('ts') or 0)
+    if age < 30:          # 可能是刚被强杀又立刻重启，太短不算崩溃
+        return
+    global _breadcrumbs
+    if isinstance(d.get('breadcrumbs'), str) and d['breadcrumbs']:
+        _breadcrumbs = [x for x in d['breadcrumbs'].split('>') if x][-20:]
+    report('上次异常退出', base=_base, cache_dir=_cache_dir,
+           version=d.get('version') or _version, kind='crash', severity='fatal')
+
+
+def _excepthook(exc_type, exc, tb):
+    global _crashed
+    _crashed = True
+    try:
+        report('未捕获异常', exc=exc, kind='crash', severity='fatal')
+        _write_marker(clean=False)
+        _flush(2.0)
+    except Exception:
+        pass
+    if _orig_excepthook:
+        _orig_excepthook(exc_type, exc, tb)
+
+
+def _thread_hook(args):
+    global _crashed
+    _crashed = True
+    try:
+        report('线程未捕获异常', exc=args.exc_value, kind='crash', severity='fatal')
+    except Exception:
+        pass
+    if _orig_thread_hook:
+        _orig_thread_hook(args)
+
+
+def _flush(budget=4.0):
+    """退出前同步把队列发一遍（不再只等后台线程）。
+
+    2026-12-01 实测两处坑：
+    1) 只 sleep 等 worker 发，进程 os._exit 时 worker 卡在 DNS/TLS 握手上被一刀切掉；
+    2) 队列里条目带 0.1 秒级退避时间时，退出瞬间"还没到期"就被判成没活干、直接收摊。
+    所以这里先停 worker、再把盘上队列并进内存、忽略退避时间逐条同步发完。
+    """
+    global _stopping, _last
+    _stopping = True
+    time.sleep(0.35)          # 让可能正在发的那条收尾（成功了会落地，失败会回队列）
+    try:
+        rows = _rjson(_QUEUE_NAME, None)
+        if isinstance(rows, list):
+            known = set(x.get('row', {}).get('report_id') for x in _queue)
+            for x in rows:
+                if isinstance(x, dict) and isinstance(x.get('row'), dict):
+                    if x['row'].get('report_id') not in known:
+                        x['next'] = 0
+                        with _lock:
+                            _queue.append(x)
+    except Exception:
+        pass
+    deadline = time.time() + budget
+    while time.time() < deadline:
+        with _lock:
+            item = None
+            for i, it in enumerate(_queue):
+                item = _queue.pop(i)
+                break
+        if item is None:
+            break
+        row = item.get('row') or {}
+        if _schema_v2 is False:
+            row = {k: v for k, v in row.items() if k in _FIELDS_V1}
+        try:
+            ok, msg, missing = _send(row)
+        except Exception as e:
+            ok, msg, missing = False, '上报失败(已忽略): %s' % type(e).__name__, False
+        if missing:
+            _set_capability(False)
+        if ok:
+            with _lock:
+                _last = {'ok': True, 'msg': msg, 'ts': int(time.time())}
+            _wjson(_STATUS_NAME, dict(_last))
+        else:
+            item['tries'] = int(item.get('tries', 0)) + 1
+            if item['tries'] <= len(_BACKOFF):
+                item['next'] = time.time() + _BACKOFF[min(item['tries'] - 1, len(_BACKOFF) - 1)]
+                with _lock:
+                    _queue.append(item)
+            with _lock:
+                _last = {'ok': False, 'msg': '%s 待重试' % msg, 'ts': int(time.time())}
+            _wjson(_STATUS_NAME, dict(_last))
+    _save_queue()
+
+
+def _on_exit():
+    global _stopping
+    try:
+        report('退出:异常' if _crashed else '退出:正常', base=_base, cache_dir=_cache_dir,
+               kind='session', severity='fatal' if _crashed else 'info')
+        _write_marker(clean=True)
+        _flush(4.0)
+    except Exception:
+        pass
+    _stopping = True
+
+
+_shutdown_done = False
+
+
+def shutdown():
+    """显式收尾：写会话结束记录 + 尽力冲队列。
+
+    进程用 os._exit(0) 硬退时 atexit 不会执行，必须在退前自己调一次；
+    重复调用安全（只生效一次）。
+    """
+    global _shutdown_done, _stopping
+    if _shutdown_done:
+        return
+    _shutdown_done = True
+    _stopping = True          # 先让后台线程停手，最后一条由主线程自己发
+    try:
+        _on_exit()
+    except Exception:
+        pass
