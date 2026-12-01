@@ -28,7 +28,8 @@ ASSETS = HERE.parent / "src"
 # 处直接 raise「缺图标」, 等于自己把发版门堵住。改成取已经随包带的 src 那份, 少一个隐性输入。
 ICON = ASSETS / "LIVE直播源.ico"
 MAIN = HERE / "LIVE直播源.py"
-CODE_PAYLOAD = ["_ed25519.py", "_tray.py", "_toast.py", "tray.ico", "tray_busy.ico"]
+CODE_PAYLOAD = ["_ed25519.py", "_tray.py", "_toast.py", "tray.ico", "tray_busy.ico",
+                "运行日志.py", "错误上报.py"]
 ASSET_PAYLOAD = ["LIVE直播源.ico"]
 
 

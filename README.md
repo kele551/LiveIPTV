@@ -20,7 +20,7 @@
 <img alt="Category" src="https://img.shields.io/badge/分类-应用软件-blue?style=flat-square">
 <img alt="Single File" src="https://img.shields.io/badge/形态-单文件exe-blue?style=flat-square">
 <img alt="Free" src="https://img.shields.io/badge/费用-免费无广告-brightgreen?style=flat-square">
-<img alt="No Tracking" src="https://img.shields.io/badge/用户数据-不采集不上传-green?style=flat-square">
+<img alt="Privacy" src="https://img.shields.io/badge/用户数据-只发脱敏错误记录可关闭-green?style=flat-square">
 
 <a href="https://github.com/kele551/LiveIPTV/releases"><img alt="Download from GitHub" src="https://img.shields.io/badge/%F0%9F%93%A5_%E4%B8%8B%E8%BD%BD-GitHub%E4%B8%BB%E6%BA%90-24292f?style=flat-square&logo=github&logoColor=white&labelColor=3d4552"></a>
 <a href="https://github.com/kele551/LiveIPTV"><img alt="GitHub source" src="https://img.shields.io/badge/%F0%9F%90%99_%E6%BA%90%E7%A0%81-GitHub%E4%BB%93%E5%BA%93-24292f?style=flat-square&logo=github&logoColor=white&labelColor=3d4552"></a>
@@ -248,7 +248,7 @@ python tests/test_logic.py        # 判据单测（缓存守卫、统计口径�
 
 ## 合规与免责
 
-- **免费、无广告、不收费**；**不采集、不上传任何用户数据**：没有账号系统、没有统计上报、没有广告，运行数据只写本机数据目录。
+- **免费、无广告、不收费**；除默认发送、可一键关闭的脱敏错误记录外，**不采集、不上传任何用户数据**：没有账号系统、没有统计上报、没有广告，运行数据只写本机数据目录。
 - 程序**不含任何直播内容**，不存储、不转发、不二次分发；只整理公开可访问的链接并做可用性测试。
 - 所有频道、台标、节目内容的权利归各自权利人；本工具与任何电视台、平台、运营商**没有隶属关系**，也不代表其认可。
 - 内容来自第三方公开列表，其合法性、稳定性、画质不由本工具保证；请遵守所在地法律法规，仅作个人学习与自用。

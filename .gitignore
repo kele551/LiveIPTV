@@ -28,3 +28,14 @@ secrets/
 Thumbs.db
 desktop.ini
 .DS_Store
+# 2026-12-01 错误上报接入：运行期产物与真实配置不入库
+bad_hosts.json
+builtin_epg_cache.json
+cctv_epg_cache.json
+logos/
+tvlist.json
+崩溃日志.txt
+运行日志.jsonl
+运行日志.txt
+错误上报.local.json
+错误摘要.json

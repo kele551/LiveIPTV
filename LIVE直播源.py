@@ -108,6 +108,59 @@ FAV_PATH = BASE / "favourites.json"          # 收藏(星标)：落盘在这里�
 EPG_CACHE_PATH = BASE / "epg_cache.json"     # EPG 节目单缓存(6 小时)，重启后不重复抓
 CEPG_CACHE_PATH = BASE / "cctv_epg_cache.json"  # 内置央视频目单缓存(45 分钟)
 
+# ── 结构化运行日志：给智能体直接调取（2026-11-29 用户定「日志不是单纯记录」）──────
+# 四个文件落在数据目录：运行日志.jsonl / 运行日志.txt / 错误摘要.json（去重，最多 30 条）
+# / 崩溃日志.txt（faulthandler 硬崩溃转储）；页面侧另有 GET /api/diag 一条取现场。
+# 模块坏了只是少一份日志，不影响取源与播放（fail-open）。
+try:
+    from 运行日志 import install as _rlog_install
+    from 运行日志 import log as _rlog_log
+    from 运行日志 import error as _rlog_error
+    from 运行日志 import summary_path as _rlog_summary
+
+    RLOG = _rlog_install(APP_NAME, str(BASE))
+except Exception:                               # noqa: BLE001
+    RLOG = None
+
+    def _rlog_log(event, level="INFO", **fields):   # noqa: ARG001
+        return None
+
+    def _rlog_error(event, exc=None, **fields):     # noqa: ARG001
+        return None
+
+    def _rlog_summary(data_dir):                    # noqa: ARG001
+        return ""
+
+# ── 错误上报（2026-12-01）：脱敏后 POST 共享错误库，默认开启、用户可一键关闭 ──
+try:
+    import 错误上报 as _report
+except Exception:                               # noqa: BLE001
+    class _ReportStub(object):
+        @staticmethod
+        def report(*a, **k):
+            return False
+        @staticmethod
+        def enabled(*a, **k):
+            return False
+        @staticmethod
+        def status():
+            return {'ok': None, 'msg': 'report module unavailable', 'ts': 0}
+    _report = _ReportStub()
+
+
+def _maybe_report(event, exc=None):
+    """真实错误点统一入口：异步上报，永不阻塞、永不抛异常。"""
+    try:
+        import threading as _th
+        _th.Thread(target=_report.report, args=(event, exc),
+                   kwargs={'base': str(BASE), 'cache_dir': str(BASE),
+                           'version': VERSION, 'build_id': VERSION},
+                   daemon=True).start()
+    except Exception:
+        pass
+
+_ERR_WORDS = ("失败", "错误", "异常", "超时", "打不开", "连不上", "ERR", "error")
+
 # ---------------------------------------------------------------- 配置
 
 # 全部使用境外公开源(GitHub raw / iptv-org 站点 / jsdelivr / epg.pw)，
@@ -422,6 +475,14 @@ def log(msg):
             with open(LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
     except OSError:
+        pass
+    # 同一行再落一份结构化（JSON 行 + 去重摘要），智能体读这一份就够
+    try:
+        _lv = "WARN" if any(k in str(msg) for k in _ERR_WORDS) else "INFO"
+        _rlog_log("日志", _lv, 内容=str(msg))
+        if _lv == "WARN":
+            _maybe_report(str(msg)[:120])
+    except Exception:                       # noqa: BLE001
         pass
 
 
@@ -5104,6 +5165,7 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>LIVE直播源</title>
 <link rel="icon" href="__FAVICON__">
 <style>
@@ -5143,9 +5205,12 @@ a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
 ::selection{background:color-mix(in srgb,var(--accent) 32%,transparent)}
-::-webkit-scrollbar{width:10px;height:10px}
-::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:8px;border:2px solid var(--bg)}
-::-webkit-scrollbar-track{background:transparent}
+html{scrollbar-color:var(--line-2) transparent;scrollbar-width:auto}
+@supports not (scrollbar-color: auto){
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:8px;border:2px solid var(--bg)}
+  ::-webkit-scrollbar-track{background:transparent}
+}
 .muted{color:var(--txt-3)}
 .spacer{flex:1}
 .hint{font-size:var(--fs-meta);color:var(--txt-3);line-height:1.6}
@@ -5489,9 +5554,10 @@ function normMode(m){ return (m==="dark"||m==="light") ? m : "auto" }
     var q=urlTheme();
     if(q) d=(q==="dark");
     document.documentElement.dataset.theme=d?"dark":"light";
+    try{var mm=document.querySelector('meta[name="color-scheme"]');if(mm)mm.content=d?"dark":"light";}catch(e){}
     var a=localStorage.getItem("ui-accent")||"default";
     if(a!=="default") document.documentElement.dataset.accent=a;
-  }catch(e){document.documentElement.dataset.theme="dark"}
+  }catch(e){document.documentElement.dataset.theme="dark";try{var mm=document.querySelector('meta[name="color-scheme"]');if(mm)mm.content="dark";}catch(_){}}
 })();
 </script>
 </head>
@@ -5731,6 +5797,7 @@ function applyTheme(mode){
   var th = (mode==="dark"||mode==="light") ? mode : (sysDark() ? "dark" : "light");
   if(URLTHEME) th = URLTHEME;
   document.documentElement.dataset.theme = th;
+  try{var mm=document.querySelector('meta[name="color-scheme"]');if(mm)mm.content=th==="dark"?"dark":"light";}catch(e){}
   var b=$("btnTheme");
   if(b) b.title = "切换明暗（当前：" + (mode==="auto"?"跟随系统 · ":"") + (th==="dark"?"暗色":"亮色") + "）";
 }
@@ -6690,6 +6757,68 @@ html[data-accent]{--accent-soft:color-mix(in srgb,var(--accent) 14%,transparent)
 
 # ---------------------------------------------------------------- HTTP 服务
 
+DIAG_WHAT = ("LIVE直播源：从各路公开源抓直播频道，去重整理成一份能直接订阅的直播列表"
+             "（桌面 m3u / txt / tvlist，也能开局域网地址让电视盒子直接拉），"
+             "按设定间隔自动更新；不管播放，只保证这份列表有台、能连。")
+
+
+def _diag_self(updater, cfg, port=0):
+    """先说我干什么，再逐环节报状态（2026-11-29 用户口径：诊断别一上来堆报错）"""
+    checks = []
+
+    def chk(ok, name, detail=""):
+        checks.append({"ok": bool(ok), "name": name, "detail": str(detail)[:200]})
+
+    st = dict(updater.state or {})
+    with updater.lock:
+        nch = len(updater.channels)
+    # 1 频道池
+    stats = dict(st.get("stats") or {})
+    live_n = int(stats.get("live") or 0)
+    chk(nch > 0, "频道表",
+        "%d 台（活 %d / 组 %d），上次更新 %s" % (
+            nch, live_n, len(stats.get("by_group") or {}), st.get("last_update") or "还没跑过"))
+    # 2 各源健康
+    ss = st.get("source_stats") or {}
+    bad = [v.get("name") or k for k, v in ss.items() if not v.get("ok")]
+    chk(bool(ss), "抓取源健康",
+        ("%d 个源，正常 %d，连挂：%s" % (len(ss), len(ss) - len(bad), "、".join(bad[:6])) if bad
+         else "%d 个源全正常" % len(ss)) if ss else "还没抓过，没有源记录")
+    # 3 有没有在跑更新 / 上次错
+    chk(not st.get("error"), "更新状态",
+        ("正在跑：" + str(st.get("phase")) if st.get("updating")
+         else (st.get("error") or "空闲，上次没报错")))
+    # 4 生成的订阅文件
+    op = str(cfg.get("output_path") or "")
+    try:
+        sz = os.path.getsize(op)
+        mt = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(op)))
+        chk(True, "订阅文件", "%s（%.1f KB，%s 写的）" % (op, sz / 1024.0, mt))
+    except OSError:
+        chk(nch > 0, "订阅文件", "%s（还没生成）" % (op or "保存位置没配"))
+    # 5 托盘 / 局域网
+    chk(True, "托盘", "在跑" if (_TRAY is not None and getattr(_TRAY, "_ok", False)) else "没开（不影响出列表）")
+    if cfg.get("lan"):
+        chk(True, "局域网订阅", _lan_detail(port))
+    # 6 节目单
+    try:
+        n_epg = len(json.load(open(str(BASE / "cctv_epg_cache.json"), encoding="utf-8")) or {})
+    except Exception:                       # noqa: BLE001
+        n_epg = 0
+    chk(True, "节目单缓存", "%d 个台的 EPG" % n_epg if n_epg else "还没缓存（界面节目单会空）")
+    bad_names = [c["name"] for c in checks if not c["ok"]]
+    return {"what": DIAG_WHAT, "checks": checks,
+            "verdict": "能用" if not bad_names else "有问题：" + "、".join(bad_names)}
+
+
+def _lan_detail(port=0):
+    try:
+        ip = _lan_ip()
+    except Exception:                       # noqa: BLE001
+        ip = ""
+    return "http://%s:%d/list.m3u" % (ip, port) if ip else "已开，但这会儿没拿到本机局域网 IP"
+
+
 class Handler(BaseHTTPRequestHandler):
     updater = None
     cfg = None
@@ -6802,6 +6931,65 @@ class Handler(BaseHTTPRequestHandler):
             "lan_url": ("http://%s:%d/list.m3u" % (_lan_ip(), _SERVER.server_address[1])
                         if self.cfg.get("lan") and _lan_ip() else ""),
             })
+        if path == "/api/health":
+            # 全量可播总览（2026-11-30 补，对照 IPTV外壳样板）：逐台看最终选中源
+            # 是否处于验证器实测的 live 状态——零网络请求、纯读验证结果，不冲击源站。
+            # （源验证器每轮更新已对全部候选源做实测码率/分辨率探测，这里只把结果汇成视图。）
+            with self.updater.lock:
+                chans = list(self.updater.channels.values())
+            total = ok_n = 0
+            bad = []
+            for ch in chans:
+                best = pick_best_source(ch)
+                if best is None:
+                    total += 1
+                    bad.append({"name": str(ch.get("name") or "")[:24], "why": "没有可用源"})
+                    continue
+                total += 1
+                if best.get("live"):
+                    ok_n += 1
+                else:
+                    bad.append({"name": str(ch.get("name") or "")[:24],
+                                "why": "最佳源本轮未验证通过"})
+            return self._json({"app": APP_NAME, "version": VERSION,
+                               "total": total, "ok": ok_n, "bad": bad[:20],
+                               "n_bad": len(bad),
+                               "note": "基于最近一轮源验证器实测结果（每轮更新时全量探测），此处零网络请求"})
+
+        if path == "/api/report/test":
+            if not _report.enabled(str(BASE), str(BASE)):
+                return self._json({"ok": False, "已开启": False,
+                                   "msg": "错误上报已被用户关闭"})
+            _report.report("上报链路测试", base=str(BASE), cache_dir=str(BASE),
+                           version=VERSION, build_id=VERSION)
+            st = _report.status()
+            return self._json({"ok": bool(st.get("ok")), "已开启": True, "状态": st})
+        if path == "/api/diag":
+            # 智能体现场包（只读）：错误摘要 + 最近 40 行结构化日志 + pid/版本
+            errors, tail = [], []
+            try:
+                p = _rlog_summary(str(BASE))
+                if p and os.path.exists(p):
+                    with open(p, encoding="utf-8") as f:
+                        summary = json.load(f) or {}
+                    errors = summary.get("errors") or summary.get("items") or []
+            except Exception:                   # noqa: BLE001
+                errors = []
+            try:
+                with open(str(BASE / "运行日志.txt"), encoding="utf-8", errors="replace") as f:
+                    tail = [ln.rstrip("\n") for ln in f.readlines()[-40:]]
+            except Exception:                   # noqa: BLE001
+                tail = []
+            try:
+                dg = _diag_self(self.updater, self.cfg, self.server.server_address[1])
+            except Exception as e:              # noqa: BLE001
+                dg = {"what": "", "checks": [], "verdict": "体检跑不起来：%r" % (e,)}
+            return self._json({"app": APP_NAME, "version": VERSION, "pid": os.getpid(),
+                               "what": dg["what"], "checks": dg["checks"],
+                               "verdict": dg["verdict"],
+                               "errors": errors, "tail": tail,
+                               "错误上报": {"已开启": _report.enabled(str(BASE), str(BASE)),
+                                          "状态": _report.status()}})
         if path == "/api/selfcheck":
             info = check_self_update(self.cfg, force=True)
             return self._json({"current": VERSION,
