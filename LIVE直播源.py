@@ -160,6 +160,8 @@ def _maybe_report(event, exc=None):
         pass
 
 _ERR_WORDS = ("失败", "错误", "异常", "超时", "打不开", "连不上", "ERR", "error")
+# 含"失败"等字样但不是程序错误的行（探测统计/性能汇总），只进日志、不当错误上报
+_REPORT_SKIP_WORDS = ("单地址耗时",)
 
 # ---------------------------------------------------------------- 配置
 
@@ -480,7 +482,7 @@ def log(msg):
     try:
         _lv = "WARN" if any(k in str(msg) for k in _ERR_WORDS) else "INFO"
         _rlog_log("日志", _lv, 内容=str(msg))
-        if _lv == "WARN":
+        if _lv == "WARN" and not any(k in str(msg) for k in _REPORT_SKIP_WORDS):
             _maybe_report(str(msg)[:120])
     except Exception:                       # noqa: BLE001
         pass
