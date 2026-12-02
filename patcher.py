@@ -35,7 +35,7 @@ RAW_BASE = "https://raw.githubusercontent.com/kele551/LiveIPTV/main/patches"
 PAGES_BASE = "https://kele551.github.io/LiveIPTV/patches"
 JSD_BASE = "https://cdn.jsdelivr.net/gh/kele551/LiveIPTV@main/patches"
 MAX_ZIP_BYTES = 20 * 1024 * 1024
-STATE = ".hotpatch"
+STATE = ".hotpatch-live"   # 与热点新闻同装在一个目录时必须分开
 CHECK_INTERVAL_S = 6 * 3600
 FIRST_CHECK_DELAY_S = 20
 _HEALTH_TIMEOUT_S = 40
@@ -54,9 +54,9 @@ def _state_dir() -> Path:
 
 def _log(msg: str) -> None:
     try:
-        p = _app_dir() / "hotpatch.log"
+        p = _app_dir() / "hotpatch-live.log"
         if p.exists() and p.stat().st_size > 256 * 1024:
-            p.replace(_app_dir() / "hotpatch.log.1")
+            p.replace(_app_dir() / "hotpatch-live.log.1")
         line = time.strftime("%Y-%m-%d %H:%M:%S") + "  " + msg + "\n"
         with p.open("a", encoding="utf-8") as f:
             f.write(line)

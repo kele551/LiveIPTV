@@ -100,7 +100,7 @@ elif getattr(sys, "frozen", False):
 else:
     BASE = Path(__file__).parent
 
-PATCH_STATE = ".hotpatch"          # 热更状态目录，与 patcher.py 保持同一套
+PATCH_STATE = ".hotpatch-live"          # 热更状态目录，与 patcher.py 保持同一套
 
 
 def _patch_seq() -> int:
