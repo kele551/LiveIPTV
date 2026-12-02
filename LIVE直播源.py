@@ -8041,8 +8041,8 @@ def main():
         import patcher as _hp
         _hp.set_app_version(VERSION)
         _hp.start_watchdog(httpd.server_address[1], "/api/diag")
-    except Exception:                  # noqa: BLE001
-        pass
+    except Exception as _e:             # noqa: BLE001
+        log("热更通道没起来（不影响播放）: %r" % (_e,))
     url = "http://127.0.0.1:%d/" % httpd.server_address[1]
     log("%s v%s 已启动: %s" % (APP_NAME, VERSION, url))
     log("M3U 保存位置: %s" % cfg["output_path"])

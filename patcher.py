@@ -251,10 +251,11 @@ def check_once() -> str:
             if seq <= from_version:
                 return f"已是最新（seq={from_version}）"
             need = str(man.get("min_launcher") or "")
-            if need and _vtuple(APP_VER) < _vtuple(need):
-                _log(f"补丁 seq={seq} 需要外壳 {need}，本机 {APP_VER}，先不装")
+            ver = _app_version()          # 2026-12-02: 必须在调用时取，模块级常量那时还是 0
+            if need and _vtuple(ver) < _vtuple(need):
+                _log(f"补丁 seq={seq} 需要外壳 {need}，本机 {ver}，先不装")
                 return "需要新外壳"
-            zname = f"hotnews-patch-{seq}.zip"
+            zname = f"{APP_NAME}-patch-{seq}.zip"
             zbytes = _http_get(f"{base}/{zname}", MAX_ZIP_BYTES, timeout=30)
             sd = _state_dir()
             sd.mkdir(parents=True, exist_ok=True)
