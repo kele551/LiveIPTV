@@ -28,7 +28,7 @@ if BASE not in sys.path:
 # 补丁必须在主程序之前生效；补丁本身出问题不能拖垮启动
 patcher = None
 try:
-    import patcher as _patcher
+    import hotpatch_live as _patcher
     _patcher.boot()
     patcher = _patcher
 except Exception:                       # noqa: BLE001

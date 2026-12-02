@@ -2,6 +2,6 @@
   "version": "1.5.0",
   "url": "https://github.com/kele551/LiveIPTV/releases/download/v1.5.0/LiveIPTV-v1.5.0.exe",
   "notes": "改成可热更的外壳版：exe 里只放启动壳，主程序改为随包文件，以后改主程序只发签名补丁、不再整包重下。功能与 1.4.6 完全一致；诊断口新增补丁序号 patchSeq。",
-  "sha256": "bbcd94ab576c1e3fb7e8dae43a33da33e81f0c87ef7838e61b4f1687dcc17ea6",
-  "size": 14714220
+  "sha256": "f8ad715bc5f6e88b85eda7d04423fed9e2ddd670988036b6fbc3b335df1b1e72",
+  "size": 14714679
 }

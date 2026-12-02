@@ -30,7 +30,7 @@ ICON = ASSETS / "LIVE直播源.ico"
 MAIN = HERE / "LIVE直播源.py"
 # 2026-12-02: 入口换启动壳，主程序改为随包数据（详见 app.py 顶部说明）
 APP = HERE / "app.py"
-CODE_PAYLOAD = ["patcher.py", "_ed25519.py", "_tray.py", "_toast.py", "tray.ico", "tray_busy.ico",
+CODE_PAYLOAD = ["hotpatch_live.py", "_ed25519.py", "_tray.py", "_toast.py", "tray.ico", "tray_busy.ico",
                 "运行日志.py", "错误上报.py"]
 ASSET_PAYLOAD = ["LIVE直播源.ico"]
 

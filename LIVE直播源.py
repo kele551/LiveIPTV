@@ -8038,7 +8038,7 @@ def main():
     # 端口一绑上，页面随时可能进来要 /api/status（那里会读 _SERVER），先赋值再算 url
     _SERVER = httpd
     try:                               # 热更通道：探活成功才认补丁，之后定时查新补丁
-        import patcher as _hp
+        import hotpatch_live as _hp   # 独立名字：同目录别家程序的 patcher.py 不能顶替
         _hp.set_app_version(VERSION)
         _hp.start_watchdog(httpd.server_address[1], "/api/diag")
     except Exception as _e:             # noqa: BLE001
