@@ -28,7 +28,9 @@ ASSETS = HERE.parent / "src"
 # 处直接 raise「缺图标」, 等于自己把发版门堵住。改成取已经随包带的 src 那份, 少一个隐性输入。
 ICON = ASSETS / "LIVE直播源.ico"
 MAIN = HERE / "LIVE直播源.py"
-CODE_PAYLOAD = ["_ed25519.py", "_tray.py", "_toast.py", "tray.ico", "tray_busy.ico",
+# 2026-12-02: 入口换启动壳，主程序改为随包数据（详见 app.py 顶部说明）
+APP = HERE / "app.py"
+CODE_PAYLOAD = ["patcher.py", "_ed25519.py", "_tray.py", "_toast.py", "tray.ico", "tray_busy.ico",
                 "运行日志.py", "错误上报.py"]
 ASSET_PAYLOAD = ["LIVE直播源.ico"]
 
@@ -43,6 +45,28 @@ def preflight():
         raise SystemExit("找不到 tools/check_page.py，拒绝打包: %s" % e)
     if check_page.main([]) != 0:
         raise SystemExit("一致性检查未通过，拒绝打包")
+
+
+def hidden_imports(path):
+    """2026-12-02: 主程序不再当入口，PyInstaller 静态分析看不到它的 import，
+    结果 concurrent 之类标准库子模块没进包，启动直接 ModuleNotFoundError。
+    这里按 AST 把主程序的顶层 import 全部转成 --hidden-import。"""
+    import ast
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    names = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                names.append(a.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                names.append(node.module)
+    seen, out = set(), []
+    for n in names:
+        if n and n not in seen and not n.startswith("."):
+            seen.add(n)
+            out.append(n)
+    return out
 
 
 def read_version():
@@ -108,7 +132,7 @@ def main():
 
     preflight()          # 页面与仓库一致性 + 语法：不过就直接拒绝打包
 
-    missing = ([f for f in [MAIN] + [HERE / p for p in CODE_PAYLOAD] if not f.is_file()]
+    missing = ([f for f in [MAIN, APP] + [HERE / p for p in CODE_PAYLOAD] if not f.is_file()]
                + [f for f in [ASSETS / p for p in ASSET_PAYLOAD] if not f.is_file()])
     if missing:
         raise SystemExit("缺文件: " + ", ".join(str(p) for p in missing))
@@ -126,6 +150,7 @@ def main():
         stage = work / "stage"
         stage.mkdir()
         shutil.copy2(MAIN, stage / MAIN.name)
+        shutil.copy2(APP, stage / APP.name)
         for p in CODE_PAYLOAD:
             shutil.copy2(HERE / p, stage / p)
         for p in ASSET_PAYLOAD:
@@ -146,8 +171,12 @@ def main():
         ]
         if not args.debug:
             cmd.append("--windowed")
+        for h in hidden_imports(stage / MAIN.name):
+            cmd += ["--hidden-import", h]
         # tray.ico / tray_busy.ico 是数据文件，PyInstaller 不会自动带上，必须 --add-data 打进包里，
         # 否则托盘只能退回 exe 的大图标（缩到 16 像素必然糊）。
+        # 主程序要作为数据进包：这样 exe 同级的同名文件才能顶替它（热更的前提）
+        cmd += ["--add-data", str(stage / MAIN.name) + os.pathsep + "."]
         for data_name in ("tray.ico", "tray_busy.ico", "LIVE直播源.ico"):
             cmd += ["--add-data", str(stage / data_name) + os.pathsep + "."]
         # 离线台标库必须随包：真机上没有它就是"全靠联网取图"，取不到就没台标
@@ -155,7 +184,7 @@ def main():
         libs = ASSETS / "logos_lib"
         if libs.is_dir():
             cmd += ["--add-data", str(libs) + os.pathsep + "logos_lib"]
-        cmd.append(str(stage / MAIN.name))
+        cmd.append(str(stage / APP.name))
         print("打包中: %s" % " ".join(cmd))
         r = subprocess.run(cmd, cwd=str(stage))
         if r.returncode != 0:

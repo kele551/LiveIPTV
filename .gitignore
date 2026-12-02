@@ -48,3 +48,8 @@ tvlist.json
 远端开关.json
 运行标记-*.json
 崩溃转储.txt
+
+# 2026-12-02 热更通道运行期产物（补丁状态与日志只在本机）
+.hotpatch/
+hotpatch.log
+hotpatch.log.1

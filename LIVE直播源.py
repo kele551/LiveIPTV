@@ -73,7 +73,7 @@ except Exception:                            # 托盘是可选功能，拿不到
 
 APP_NAME = "LIVE直播源"
 AUTHOR = "海风（kele551）"
-VERSION = "1.4.6"
+VERSION = "1.5.0"
 REPO_URL = "https://github.com/kele551/LiveIPTV"
 
 # 升级包验签公钥（Ed25519，32 字节十六进制）；对应私钥离线保管，不随仓库分发。
@@ -99,6 +99,23 @@ elif getattr(sys, "frozen", False):
         BASE = Path(sys.executable).parent
 else:
     BASE = Path(__file__).parent
+
+PATCH_STATE = ".hotpatch"          # 热更状态目录，与 patcher.py 保持同一套
+
+
+def _patch_seq() -> int:
+    """当前已生效的补丁序号；没装补丁就是 0，只给 /api/diag 上报用。"""
+    try:
+        if getattr(sys, "frozen", False):
+            root = Path(sys.executable).resolve().parent
+        else:
+            root = Path(__file__).resolve().parent
+        fp = root / PATCH_STATE / "current.json"
+        if fp.is_file():
+            return int(json.loads(fp.read_text(encoding="utf-8")).get("seq") or 0)
+    except Exception:                  # noqa: BLE001
+        return 0
+    return 0
 
 CFG_PATH = BASE / "config.json"
 CACHE_PATH = BASE / "channels.json"
@@ -207,12 +224,11 @@ SOURCES = [
     ("akira",  "国内聚合·akiralereal(GitHub)", "https://raw.githubusercontent.com/akiralereal/iptv/main/IPTV.m3u", True, "国内"),
     # best-fan 这条 2026-11-02 实测 raw.githubusercontent 连不上、jsdelivr 200，所以主地址直接走 jsdelivr
     ("bestfan","国内聚合·best-fan(GitHub)",     "https://cdn.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_all.m3u8", True, "国内"),
-    # 以下三个 2026-10-19 实测全部不可达(0/135 可播)，默认关闭，需要时可在“设置→数据源”打开：
-    # Kelvin 的 HK.m3u 38 条全超时；epg.pw 的三份列表指向 stream1.freetv.fun，本网络连不上。
+    # 以下这条 2026-10-19 实测全部不可达(0/135 可播)，默认关闭，需要时可在“设置→数据源”打开：
+    # Kelvin 的 HK.m3u 38 条全超时。
     ("kelvin", "港澳台-Kelvin",  "https://raw.githubusercontent.com/Kelvin0755/iptv-m3u-maker/master/HK.m3u", False, "港澳台"),
-    ("epg_hk", "香港-epg.pw",    "https://epg.pw/test_channels_hong_kong.m3u", False, "港澳台"),
-    ("epg_tw", "台湾-epg.pw",    "https://epg.pw/test_channels_taiwan.m3u", False, "港澳台"),
-    ("epg_mo", "澳门-epg.pw",    "https://epg.pw/test_channels_macau.m3u", False, "港澳台"),
+    # 2026-12-01：epg.pw 港/台/澳三源已整条删除（用户实际报「所有地址(含备选)均失败」）。
+    # 它们的流都指向 stream1.freetv.fun，本网络连不上、历史实测 0 可播；留着只会每轮白探 + 报错刷库。
 ]
 
 # 精选源：人工核对过的公网地址（2026-10-19 全部实测 200 + mpegurl）。
@@ -7004,7 +7020,7 @@ class Handler(BaseHTTPRequestHandler):
                 dg = {"what": "", "checks": [], "verdict": "体检跑不起来：%r" % (e,)}
             return self._json({"app": APP_NAME, "version": VERSION, "pid": os.getpid(),
                                "what": dg["what"], "checks": dg["checks"],
-                               "verdict": dg["verdict"],
+                               "verdict": dg["verdict"], "patchSeq": _patch_seq(),
                                "errors": errors, "tail": tail,
                                "错误上报": {"已开启": _report.enabled(str(BASE), str(BASE)),
                                           "状态": _report.status(),
@@ -8021,6 +8037,12 @@ def main():
         sys.exit(1)
     # 端口一绑上，页面随时可能进来要 /api/status（那里会读 _SERVER），先赋值再算 url
     _SERVER = httpd
+    try:                               # 热更通道：探活成功才认补丁，之后定时查新补丁
+        import patcher as _hp
+        _hp.set_app_version(VERSION)
+        _hp.start_watchdog(httpd.server_address[1], "/api/diag")
+    except Exception:                  # noqa: BLE001
+        pass
     url = "http://127.0.0.1:%d/" % httpd.server_address[1]
     log("%s v%s 已启动: %s" % (APP_NAME, VERSION, url))
     log("M3U 保存位置: %s" % cfg["output_path"])
