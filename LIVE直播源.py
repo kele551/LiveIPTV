@@ -7795,18 +7795,52 @@ def _swap_and_relaunch(target, newp, version):
     """
     tmp = target.with_name(target.name + ".new")
     old = target.with_name(target.name + ".old")
+
+    def _uniq(tag):
+        # 唯一名：旧 .old 删不掉时换它，绝不硬往已存在的文件上改名（那就是 WinError 183）
+        return target.with_name("%s.%s-%s-%d" % (target.name, tag,
+                                                time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
+
+    def _drop(p, tries=5):
+        for _ in range(tries):
+            try:
+                p.unlink()
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError:
+                time.sleep(0.25)
+        return False
+
     try:
         shutil.copy2(newp, tmp)
-        if old.exists():
+        # 2026-12-12 修（用户机 3 条「已下载校验通过但自动替换失败 WinError 183」）：
+        # 旧 .old 被杀软/上一个进程占着时 unlink 会失败，紧接着 os.rename 到已存在的
+        # .old 就抛 183，升级从此卡死。现在：删不掉就换唯一名，改名用 os.replace（可覆盖）、
+        # 失败再重试三次，绝不再因为一个残留文件把升级整死。
+        if old.exists() and not _drop(old):
+            old = _uniq("old")
+            log("旧 .old 删不掉（可能被杀软占着），本轮旧程序改名成 %s" % old.name)
+        moved = False
+        last_err = None
+        for _ in range(3):
             try:
-                old.unlink()
+                os.replace(target, old)  # 运行中的 exe 也允许改名；dst 还在也覆盖
+                moved = True
+                break
+            except OSError as e:
+                last_err = e
+                time.sleep(0.5)
+        if not moved:
+            old = _uniq("old")           # 换成没人占的名字再来最后一次，失败就抛
+            try:
+                os.replace(target, old)
             except OSError:
-                pass
-        os.rename(target, old)          # 运行中的 exe 也允许改名
+                raise (last_err or OSError("无法把旧程序改名"))
         try:
-            os.rename(tmp, target)
+            os.replace(tmp, target)
         except OSError:
-            os.rename(old, target)      # 放回原样，绝不把自己搞没
+            os.replace(old, target)      # 放回原样，绝不把自己搞没
             raise
     except Exception as e:
         try:
@@ -7843,15 +7877,14 @@ def _child_env():
 
 
 def _clean_stale_exe():
-    """清掉自更新留下的 <exe>.old / <exe>.new（旧进程刚退出时可能还被占着，重试几次）。"""
+    """清掉自更新留下的 <exe>.old / <exe>.new 及它们的唯一名变体（.old-时间-pid）。"""
     try:
         p = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
         if not p:
             return
-        for suf in (".old", ".new"):
-            f = p.with_name(p.name + suf)
-            if not f.exists():
-                continue
+        prefixes = (p.name + ".old", p.name + ".new")
+        cands = [f for f in p.parent.iterdir() if f.is_file() and f.name.startswith(prefixes)]
+        for f in cands:
             for _ in range(10):
                 try:
                     f.unlink()

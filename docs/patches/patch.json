@@ -1,9 +1,10 @@
 {
   "app": "live",
-  "created": "2026-12-02 14:36:07",
+  "created": "2026-12-12 15:20:42",
   "files": {
-    "LIVE直播源.py": "33af42db64605bd1eec1c4b9684131dcfd818cf9e212afb9401cb11a995a648b"
+    "LIVE直播源.py": "07d3d18c6c8a4f7320b89a80292bce1a8e8ae4491d8661811c6523750f8459ac",
+    "错误上报.py": "58b049452874d9dead6e63bea94019c5f2379b7d0e941b875c60fe2648af3347"
   },
   "min_launcher": "1.5.0",
-  "seq": 1
+  "seq": 2
 }
