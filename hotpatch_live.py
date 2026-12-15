@@ -33,7 +33,11 @@ APP_NAME = "live"
 PUBKEY_HEX = "a264516f96cffd7f79c9013fac0e480a8a6469ef5e8d1def71b6ec8df286619a"
 RAW_BASE = "https://raw.githubusercontent.com/kele551/LiveIPTV/main/patches"
 PAGES_BASE = "https://kele551.github.io/LiveIPTV/patches"
-JSD_BASE = "https://cdn.jsdelivr.net/gh/kele551/LiveIPTV@main/patches"
+# 2026-12-15 修：原来写 "@main"，而 jsDelivr 只认 "库/路径" 或 "@<tag>"，@分支名一律 404 ——
+# 这条备用从上线起就没成功过。改成不带版本（取最新 tag；内容可能落后，seq 比自己小就自然跳过）。
+JSD_BASE = "https://cdn.jsdelivr.net/gh/kele551/LiveIPTV/patches"
+# raw 整段不可用时的独立兜底：前缀代理直取 raw（清单与 .sig 实测都通）。
+PROXY_BASES = ("https://gh-proxy.com/" + RAW_BASE, "https://ghfast.top/" + RAW_BASE)
 MAX_ZIP_BYTES = 20 * 1024 * 1024
 STATE = ".hotpatch-live"   # 与热点新闻同装在一个目录时必须分开
 CHECK_INTERVAL_S = 6 * 3600
@@ -87,7 +91,10 @@ def _sha256(p: Path) -> str:
 
 def _bases() -> list[str]:
     env = (os.environ.get("LIVE_PATCH_BASE") or "").strip().rstrip("/")
-    return [env] if env else [RAW_BASE, PAGES_BASE, JSD_BASE]
+    if env:
+        return [env]
+    # raw 优先，两个前缀代理紧跟其后（raw 在国内会整段不可用），Pages 与 jsDelivr 最后兜底。
+    return [RAW_BASE, PROXY_BASES[0], PROXY_BASES[1], PAGES_BASE, JSD_BASE]
 
 
 def installed_seq() -> int:

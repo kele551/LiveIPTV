@@ -191,6 +191,28 @@ def _maybe_report(event, exc=None):
 _ERR_WORDS = ("失败", "错误", "异常", "超时", "打不开", "连不上", "ERR", "error")
 # 含"失败"等字样但不是程序错误的行（探测统计/性能汇总），只进日志、不当错误上报
 _REPORT_SKIP_WORDS = ("单地址耗时",)
+# 2026-12-13：这几类整行是纯提示/上游源抖动，日志照写，但错误上报要收着点 ——
+# EPG/节目表每天刷 70 多条把错误榜占满，真正的故障反而看不见。
+_REPORT_SKIP_PREFIX = ("提示:",)
+_REPORT_THROTTLE = {                 # 同一类 6 小时最多上报一条
+    "EPG 抓取失败": 6 * 3600,
+    "内置节目单抓取失败": 6 * 3600,
+    "内置第三方节目表抓取失败": 6 * 3600,
+    "所有地址": 6 * 3600,
+}
+_REPORT_SEEN = {}
+
+
+def _report_allowed(msg):
+    """上游降级类日志的限频闸：第一类命中就按 6 小时一条放行。"""
+    now = time.time()
+    for pre, ttl in _REPORT_THROTTLE.items():
+        if pre in msg:
+            if now - float(_REPORT_SEEN.get(pre) or 0) < ttl:
+                return False
+            _REPORT_SEEN[pre] = now
+            return True
+    return True
 
 # ---------------------------------------------------------------- 配置
 
@@ -510,7 +532,9 @@ def log(msg):
     try:
         _lv = "WARN" if any(k in str(msg) for k in _ERR_WORDS) else "INFO"
         _rlog_log("日志", _lv, 内容=str(msg))
-        if _lv == "WARN" and not any(k in str(msg) for k in _REPORT_SKIP_WORDS):
+        if (_lv == "WARN" and not any(k in str(msg) for k in _REPORT_SKIP_WORDS)
+                and not str(msg).startswith(_REPORT_SKIP_PREFIX)
+                and _report_allowed(str(msg))):
             _maybe_report(str(msg)[:120])
     except Exception:                       # noqa: BLE001
         pass
@@ -7667,34 +7691,56 @@ def check_self_update(cfg, force=False):
                 except Exception:
                     pass
                 bases.append(base)   # 分支地址兜底（CDN 刷新后就一致了）
-                bases.append("https://cdn.jsdelivr.net/gh/%s/%s@%s/%s" % (owner_repo, repo, branch, path))
+                # 2026-12-15 修：raw 直连整段不可用时（用户侧 26 条「读取升级源失败」），
+                # 原来只有 jsDelivr 一条备用，而它写的 "@<分支名>" 格式一律 404 —— 等于没有备用。
+                # 这两个前缀代理实测 raw 与 .sig 都能取（带 query 也行），各自独立挂在 raw 后面。
+                bases.append("https://gh-proxy.com/" + base)
+                bases.append("https://ghfast.top/" + base)
+                # jsDelivr 只认 "库/文件" 或 "@<tag>"；不带版本时取最新 tag，可能落后于 main，
+                # 靠「清单+签名配对验签」兜住 —— 配不上就跳过，不会装错东西。
+                bases.append("https://cdn.jsdelivr.net/gh/%s/%s/%s" % (owner_repo, repo, path))
             except Exception:
                 pass
         if not bases:
             bases = [base]
         raw, sig, data = None, b"", None
-        for attempt in range(4):
+        errs = []
+        # 用户点「检查更新」最多等 45 秒：来源再多也不许无限转圈
+        deadline = time.time() + 45
+        for attempt in range(3):
+            if raw is not None or time.time() > deadline:
+                break
             for b in bases:
+                if time.time() > deadline:
+                    break
                 sep = "&" if "?" in b else "?"
                 bust = "%st=%d" % (sep, int(time.time() * 1000) + attempt)
                 try:
-                    raw = _fetch_bytes(b + bust)
-                    sig = _fetch_bytes(b + ".sig" + bust, 15)   # 64 字节二进制或十六进制文本都吃
-                except Exception:
+                    _raw = _fetch_bytes(b + bust, 12)
+                    _sig = _fetch_bytes(b + ".sig" + bust, 12)   # 64 字节二进制或十六进制文本都吃
+                except Exception as e:
+                    errs.append("%s(%s)" % (b.split("//")[-1].split("/")[0], e))
                     continue
                 try:
-                    data = json.loads(raw.decode("utf-8", "ignore"))
+                    _data = json.loads(_raw.decode("utf-8", "ignore"))
                 except Exception:
+                    errs.append("%s(清单不是合法 JSON)" % b.split("//")[-1].split("/")[0])
                     continue
-                if not cfg.get("require_sig", True) or _verify_manifest(raw, sig):
+                if not cfg.get("require_sig", True) or _verify_manifest(_raw, _sig):
+                    raw, sig, data = _raw, _sig, _data
                     break
+                errs.append("%s(清单与签名不配套)" % b.split("//")[-1].split("/")[0])
                 if attempt >= 1:
                     log("升级源签名校验未通过(CDN 可能还没刷新)，换个来源再试")
-            else:
-                continue
-            break
         if raw is None or data is None:
-            log("读取升级源失败")
+            # 失败必须留下「哪个源、什么错」，否则用户那边永远只有一句「读取升级源失败」，
+            # 排查只能靠猜（2026-12-15 的 26 条就是这么来的）。
+            seen, uniq = set(), []
+            for e in errs:
+                if e not in seen:
+                    seen.add(e)
+                    uniq.append(e)
+            log("读取升级源失败（%d 次尝试都失败）：%s" % (len(errs), "；".join(uniq[:6])))
             return None
         if cfg.get("require_sig", True):
             if not (sig.strip() if isinstance(sig, (bytes, str)) else sig):
