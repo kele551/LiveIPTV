@@ -10,24 +10,24 @@ exe 里的主程序是"可替换文件"，改主程序不用重发整包，只�
 - 改动：`LIVE直播源.py` 清单源改为 raw → gh-proxy → ghfast.top → jsDelivr（不带版本），整轮限 45 秒，失败日志写清「几次尝试 + 每个源什么错」；`hotpatch_live.py` 补丁源同样加两个前缀代理、jsDelivr 去掉 `@main`。
 - 实测：正常 / raw 全断 两种情形都能读到 1.5.0 并验签通过；全断时返回失败且日志带原因；本地模拟目录装 seq=3 后两文件 sha 与清单一致、`current.json` seq=3。
 
+**seq=4（2026-12-17）· 节目单类降级提示不再进云端**
+- 现象：`EPG 抓取失败` 7 天 275 条、`内置节目单抓取失败` 10 条、`内置第三方节目表抓取失败` 2 条 —— 同一台机器每 30 分钟一条，把真故障全埋了。
+- 根因：这三类都自带「不影响其它功能」，本是降级提示却按 error 上报；12-13 加的 6 小时节流只进了源码，exe（12-02 打的）里没有这段，所以一直刷。
+- 改动：`LIVE直播源.py` 增 `_REPORT_SILENT_PREFIX`，这三类**只写本地 client.log，不再上报云端**；`_REPORT_THROTTLE` 只留「所有地址」。
+- 实测：线上 raw 回读验签 PASS、zip 内文件 sha 与清单一致；模拟目录装 seq=4 后 `installed_seq=4`。
+
 ## 客户端怎么用
 - 启动先跑补丁（`app.py` → `patcher.boot()`），再加载 `LIVE直播源.py`（优先 exe 同级，其次包内）。
 - 每次启动探活成功才认补丁；连续两次起不来就自动回滚到上一份。
 - 补丁源顺序：raw.githubusercontent.com → gh-proxy.com 前缀 → ghfast.top 前缀 → GitHub Pages → jsDelivr（不带版本，取最新 tag）；可用环境变量 `LIVE_PATCH_BASE` 顶掉（自测用）。
-- 状态与日志：exe 同级 `.hotpatch\\`（current.json / pending.json / backup\\）、`hotpatch.log`。
+- 状态与日志：exe 同级 `.hotpatch-live\`（current.json / pending.json / backup\）、`hotpatch-live.log`。
 - 诊断口 `/api/diag` 的 `patchSeq` 就是当前生效补丁序号。
 
-## 出一份补丁
+## 出一份补丁（2026-12-17 起用通用打包器）
 ```bat
-python F:\AgentWorkspace\projects\热点新闻\tools\热更原型.py pack ^
-  --app live --seq 2 ^
-  --src  <改了文件的暂存目录> ^
-  --files LIVE直播源.py ^
-  --out  F:\AgentWorkspace\projects\LIVE直播源\repo\patches ^
-  --min-launcher 1.5.0 --key <私钥转成的十六进制文件>
+python F:\AgentWorkspace\tools\热更打包.py --app live --seq 5 ^
+  --repo F:\AgentWorkspace\projects\LIVE直播源\repo ^
+  --files LIVE直播源.py --min-launcher 1.5.0
 ```
-然后把 `patches\\` 三件套（patch.json / patch.sig / live-patch-<seq>.zip）**原样复制**到 `docs\\patches\\`。
-不要重新 pack 第二份：时间戳变了签名就变了，必须同一份字节。
-
-私钥是二进制 32 字节（`F:\AgentWorkspace\secrets\raw\live-iptv-ed25519.key`），`ed25519密钥工具.py` 只吃十六进制文本，
-签名时直接用项目里的 `_ed25519.signature(raw, sk)` 签 `version.json` / 用 hex 文本喂 pack 工具。
+一次写完 `patches\` 与 `docs\patches\` 两份、自动签名并自验（同一份字节，不用手抄）。
+私钥是二进制 32 字节（`F:\AgentWorkspace\secrets\raw\live-iptv-ed25519.key`），打包器已兼容二进制与十六进制两种格式。
