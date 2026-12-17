@@ -1,10 +1,9 @@
 {
   "app": "live",
-  "created": "2026-12-15 20:10:24",
+  "created": "2026-12-17 09:09:28",
   "files": {
-    "LIVE直播源.py": "5335b2d059f5c5f0d3c6f65bf41998326d0c07916be93143a934cf9586a8f873",
-    "hotpatch_live.py": "a2d05fe150681e9a944c39f7999a17a98261d1eae4958f4e1cde4d5f7f164ed2"
+    "LIVE直播源.py": "dfebe5afbaf7922f173832a7c1127cef589c448d1d33598194654d710a9109cc"
   },
   "min_launcher": "1.5.0",
-  "seq": 3
+  "seq": 4
 }

@@ -194,10 +194,11 @@ _REPORT_SKIP_WORDS = ("单地址耗时",)
 # 2026-12-13：这几类整行是纯提示/上游源抖动，日志照写，但错误上报要收着点 ——
 # EPG/节目表每天刷 70 多条把错误榜占满，真正的故障反而看不见。
 _REPORT_SKIP_PREFIX = ("提示:",)
+# 2026-12-17：EPG / 内置节目单 / 第三方节目表这三类每 30 分钟刷一条，且都自带「不影响其它功能」，
+# 只在本地 client.log 留证，**不再进云端上报** —— 云端留给真故障，否则错误榜永远被它们占满
+# （12-16~12-17 实测：同一台机器每 30 分钟一条，7 天 274 条，把真问题全埋了）。
+_REPORT_SILENT_PREFIX = ("EPG 抓取失败", "内置节目单抓取失败", "内置第三方节目表抓取失败")
 _REPORT_THROTTLE = {                 # 同一类 6 小时最多上报一条
-    "EPG 抓取失败": 6 * 3600,
-    "内置节目单抓取失败": 6 * 3600,
-    "内置第三方节目表抓取失败": 6 * 3600,
     "所有地址": 6 * 3600,
 }
 _REPORT_SEEN = {}
@@ -534,6 +535,7 @@ def log(msg):
         _rlog_log("日志", _lv, 内容=str(msg))
         if (_lv == "WARN" and not any(k in str(msg) for k in _REPORT_SKIP_WORDS)
                 and not str(msg).startswith(_REPORT_SKIP_PREFIX)
+                and not str(msg).startswith(_REPORT_SILENT_PREFIX)
                 and _report_allowed(str(msg))):
             _maybe_report(str(msg)[:120])
     except Exception:                       # noqa: BLE001
