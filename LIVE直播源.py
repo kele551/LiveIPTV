@@ -198,8 +198,15 @@ _REPORT_SKIP_PREFIX = ("提示:",)
 # 只在本地 client.log 留证，**不再进云端上报** —— 云端留给真故障，否则错误榜永远被它们占满
 # （12-16~12-17 实测：同一台机器每 30 分钟一条，7 天 274 条，把真问题全埋了）。
 _REPORT_SILENT_PREFIX = ("EPG 抓取失败", "内置节目单抓取失败", "内置第三方节目表抓取失败")
+# 2026-12-18：单个上游源挂掉是常态（iptv-org 里不少国家台早就没画面了），界面已用
+# 「0 条」标出来，不该占云端错误榜 —— 12-17/12-18 云端光这一类就 12 条、每源一个指纹。
+# 只有**所有启用的源同时拿不到**才算本机故障，那种情况在 fetch 结束处单独报一条。
+_REPORT_SILENT_SUBSTR = ("所有地址(含备选)均失败",)
 _REPORT_THROTTLE = {                 # 同一类 6 小时最多上报一条
     "所有地址": 6 * 3600,
+    # 升级源读取失败：每次启动最多一条，且各出口都被挡时才出现，一天一条足够，
+    # 别让「没升成级」把错误榜刷满（12-17/12-18 各有 1 条，频率不高但没必要）。
+    "读取升级源失败": 24 * 3600,
 }
 _REPORT_SEEN = {}
 
@@ -536,6 +543,7 @@ def log(msg):
         if (_lv == "WARN" and not any(k in str(msg) for k in _REPORT_SKIP_WORDS)
                 and not str(msg).startswith(_REPORT_SKIP_PREFIX)
                 and not str(msg).startswith(_REPORT_SILENT_PREFIX)
+                and not any(k in str(msg) for k in _REPORT_SILENT_SUBSTR)
                 and _report_allowed(str(msg))):
             _maybe_report(str(msg)[:120])
     except Exception:                       # noqa: BLE001
@@ -3390,6 +3398,17 @@ class Updater:
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
             list(ex.map(fetch_one, enabled))
 
+        # 【2026-12-18】所有启用源都没取到清单 = 本机网络/出口有问题，这才是真故障：
+        # 单源失败已按 _REPORT_SILENT_SUBSTR 只留在本地日志，聚合信号靠这一条顶上。
+        try:
+            if per_source and all(not v[4] for v in per_source.values()):
+                # 措辞里必须带「失败」：log() 靠 _ERR_WORDS 判级别，不然这条既不进日志告警、
+                # 也不会被上报，等于把真故障静默掉了。
+                log("全部数据源不可用：%d 个源全部抓取失败(网络或出口可能有问题)"
+                    % len(per_source))
+        except Exception:
+            pass
+
         # 每个源抽 20 条实测一下"能播多少"(不是全测，全测太慢)：
         # 结果既写进界面的源列表，也用来给候选地址排序、把明显不行的源剪掉
         sample_todo = []
@@ -4237,7 +4256,16 @@ class Updater:
                 return False        # 数据已读进内存，但告诉调用方"这轮还得重抓"
             return True
         except Exception as e:
-            log("缓存加载失败: %s" % e)
+            # 【2026-12-18】缓存文件损坏（断电、磁盘写一半、手改坏）不是程序故障：
+            # 把它挪到 <名>.bad.json 留证，本轮重抓一遍就能自愈。
+            # 日志走「提示:」前缀 —— 这类自愈问题不进云端错误榜（原来报 WARN 会占一条）。
+            bad = CACHE_PATH.with_name(CACHE_PATH.stem + ".bad.json")
+            try:
+                if CACHE_PATH.exists():
+                    CACHE_PATH.replace(bad)
+                log("提示: 缓存文件损坏(已备份为 %s，本轮重新抓取): %s" % (bad.name, e))
+            except OSError:
+                log("提示: 缓存文件损坏(无法备份，本轮重新抓取): %s" % e)
             return False
 
     # ---------- M3U 写出(每频道只写程序筛选出的唯一最佳源，不列备选) ----------
