@@ -256,7 +256,11 @@ def check_once() -> str:
                 continue
             seq = int(man.get("seq") or 0)
             if seq <= from_version:
-                return f"已是最新（seq={from_version}）"
+                # 2026-12-18：某个源落后 ≠ 全网最新。raw / jsDelivr 对 patch.json 都有 CDN 缓存，
+                # 新补丁推上去后几十分钟内第一个源还在返回老 seq。以前这里直接 return「已是最新」，
+                # 补丁就永远到不了用户手里。现在换下一个源继续问，全部问完才认「已是最新」。
+                last = f"已是最新（seq={from_version}）"
+                continue
             need = str(man.get("min_launcher") or "")
             ver = _app_version()          # 2026-12-02: 必须在调用时取，模块级常量那时还是 0
             if need and _vtuple(ver) < _vtuple(need):
