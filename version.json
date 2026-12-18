@@ -1,7 +1,7 @@
 {
-  "version": "1.5.0",
-  "url": "https://github.com/kele551/LiveIPTV/releases/download/v1.5.0/LiveIPTV-v1.5.0.exe",
-  "notes": "改成可热更的外壳版：exe 里只放启动壳，主程序改为随包文件，以后改主程序只发签名补丁、不再整包重下。功能与 1.4.6 完全一致；诊断口新增补丁序号 patchSeq。",
-  "sha256": "f8ad715bc5f6e88b85eda7d04423fed9e2ddd670988036b6fbc3b335df1b1e72",
-  "size": 14714679
+  "version": "1.5.1",
+  "url": "https://github.com/kele551/LiveIPTV/releases/download/v1.5.1/LiveIPTV-v1.5.1.exe",
+  "notes": "错误上报内核升级：只报真 bug —— 关机/重启带走的退出不再报 fatal；浏览器关页面、代理重置这类连接断开不再报错；单个源所有地址失败只写本地日志，只有全部数据源同时不可用才报一条汇总。",
+  "sha256": "525327a8832fe6eee7cb6d431ea1a78d44875c6c1ba82e78e0cded9239b40dae",
+  "size": 14722583
 }
