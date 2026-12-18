@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """可选错误上报 v2——脱敏后 POST 到共享错误库，默认开启、用户可一键关闭。
 
 v2 在 v1（9 字段白名单）基础上补齐开源社区通行做法：
@@ -40,7 +40,7 @@ _BUILTIN_URL = 'https://llemyzdbfxwzpnmwviwy.supabase.co'
 _BUILTIN_KEY = 'sb_publishable_tuepS2QT3eMYlKPq1KRWvg_uBv925I2'
 _TABLE = 'errors'
 _SWITCH_TABLE = 'error_report_switch'
-_PROJECT = 'live-iptv'          # 各项目复制后只改这一行
+_PROJECT = 'live-iptv'     # 本副本归属：健康数据库技能
 
 # 只发这些字段（白名单）；任何其它字段一律丢弃
 _FIELDS_V1 = ('project', 'report_id', 'event', 'exc_type', 'stack_tail',
@@ -55,6 +55,13 @@ _RE_UNIXPATH = re.compile(r'(?<![\w])/(?:Users|home|root|tmp|var|etc)/[^\s\'"<>]
 _RE_IP = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
 _RE_EMAIL = re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
 _RE_TOKEN = re.compile(r'(?i)(token|key|secret|auth|bearer|password|passwd)[=: ]+[A-Za-z0-9._\-]{6,}')
+# 个人数据（2026-12-18 补：bug 要收，个人信息一个都不收）
+_RE_PHONE = re.compile(r'(?<!\d)1[3-9]\d{9}(?!\d)')
+_RE_IDCARD = re.compile(r'(?<!\d)\d{17}[\dXx](?!\d)')
+_RE_BP = re.compile(r'(?<!\d)\d{2,3}\s*[/／]\s*\d{2,3}(?!\d)')
+_RE_MEASURE = re.compile(
+    r'(?<![\w.])\d+(?:\.\d+)?\s*(mmHg|kPa|kg|公斤|斤|ml|mL|毫升|cm|厘米|mm|毫米|mg|mmol/L|次/分|bpm|°C|℃|%)')
+_name_res = ()           # 「敏感词」正则表，由 _load() 按 local.json 设置
 
 _CFG_NAME = '错误上报.local.json'
 _QUEUE_NAME = '上报队列-main.jsonl'
@@ -74,6 +81,7 @@ _CAP_TTL = 24 * 3600     # 旧库降级后 24 小时再探一次 v2 字段
 _lock = threading.Lock()
 _cfg = None
 _cfg_loaded = False
+_cfg_key = None
 _base = ''
 _cache_dir = ''
 _version = ''
@@ -94,6 +102,7 @@ _stopping = False
 _hooks_installed = False
 _crashed = False
 _breadcrumbs = []
+_last_exc_desc = ''       # 最近一次未捕获异常的「类型: 消息」，退出回执用它带上线索
 _orig_excepthook = None
 _orig_thread_hook = None
 
@@ -109,17 +118,25 @@ def _scrub(s):
     s = _RE_UNIXPATH.sub('[PATH]', s)
     s = _RE_EMAIL.sub('[EMAIL]', s)
     s = _RE_IP.sub('[IP]', s)
+    s = _RE_PHONE.sub('[PHONE]', s)
+    s = _RE_IDCARD.sub('[IDCARD]', s)
+    s = _RE_BP.sub('[血压]', s)
+    s = _RE_MEASURE.sub(lambda m: '[值]' + m.group(1), s)
+    for rx in _name_res:               # local.json 里登记的「敏感词」（人名等）
+        s = rx.sub('[名]', s)
     return s[:500]
 
 
 def _config_path(base, cache_dir):
-    for d in (base, cache_dir):
+    """按优先级列出可能存在的 local.json（cache 在前：setup 写的那份最准）。"""
+    out = []
+    for d in (cache_dir, base):
         if not d:
             continue
         p = os.path.join(d, _CFG_NAME)
         if os.path.isfile(p):
-            return p
-    return None
+            out.append(p)
+    return out
 
 
 def _valid_url(url):
@@ -128,34 +145,67 @@ def _valid_url(url):
 
 
 def _load(base, cache_dir):
-    """默认用内置配置（开启）；local.json 可关闭或覆盖。"""
-    global _cfg, _cfg_loaded
-    if _cfg_loaded:
+    """默认用内置配置（开启）；local.json 可关闭或覆盖。
+
+    缓存按 (base, cache_dir) 分键：同一进程里给多个程序装上报时，
+    不能让第一个程序的项目名把后面的都串成同一个。
+    2026-12-18：cache 目录（setup 写的）优先于程序目录的旧配置，否则老程序里
+    硬编码的英文项目名会把新程序名盖掉（云端按程序分组就串了）；任一文件写
+    {"启用": false} 仍然整体关闭。
+    """
+    global _cfg, _cfg_loaded, _cfg_key, _name_res
+    k = (base or '', cache_dir or '')
+    if _cfg_loaded and _cfg_key == k:
         return _cfg
+    _cfg_key = k
     _cfg_loaded = True
-    p = _config_path(base, cache_dir)
-    if p:
+    _cfg = None
+    _name_res = ()
+    proj = _PROJECT
+    pals = _config_path(base, cache_dir)
+    names = []
+    got_proj = False
+    url = key = ''
+    tbl = _TABLE
+    for p in pals:
         try:
             with open(p, encoding='utf-8-sig') as f:
                 c = json.load(f)
-            if not c.get('启用', True):
-                _cfg = None
-                return None
+        except Exception:
+            continue
+        if not isinstance(c, dict):
+            continue
+        if not c.get('启用', True):
+            _cfg = None
+            return None
+        if not got_proj:
+            # 项目名独立生效：各程序只写 {"项目名": "..."} 也能在云端分开统计
+            proj = str(c.get('项目名') or c.get('project') or _PROJECT).strip()[:40] or _PROJECT
+            got_proj = True
+        if not (url and key):
             url = str(c.get('supabase_url') or '').strip().rstrip('/')
             key = str(c.get('anon_key') or '').strip()
-            if url and key and _valid_url(url):
-                _cfg = {
-                    'url': url + '/rest/v1/' + str(c.get('表名') or _TABLE).strip(),
-                    'key': key,
-                    'project': str(c.get('项目名') or _PROJECT).strip()[:40],
-                }
-                return _cfg
-        except Exception:
-            pass
+            tbl = str(c.get('表名') or _TABLE).strip()
+        w = c.get('敏感词') or []
+        if isinstance(w, str):
+            w = [w]
+        for x in w:
+            x = str(x or '').strip()
+            if x and x not in names:
+                names.append(x)
+    if names:
+        _name_res = tuple(re.compile(re.escape(x), re.I) for x in sorted(names, key=len, reverse=True))
+    if url and key and _valid_url(url):
+        _cfg = {
+            'url': url + '/rest/v1/' + tbl,
+            'key': key,
+            'project': proj,
+        }
+        return _cfg
     _cfg = {
         'url': _BUILTIN_URL + '/rest/v1/' + _TABLE,
         'key': _BUILTIN_KEY,
-        'project': _PROJECT,
+        'project': proj,
     }
     return _cfg
 
@@ -531,6 +581,11 @@ def install(base='', cache_dir='', version='', build_id='', provider='', role='m
     global _session_id, _started_at, _hooks_installed, _orig_excepthook, _orig_thread_hook
     global _QUEUE_NAME, _PREVIEW_NAME, _STATUS_NAME
     try:
+        if _hooks_installed:
+            # 已装过：身份与数据目录以**第一次** install（外层启动壳）为准。
+            # 否则 server.py / 主程序里自带的老 install(provider="iptv-shell") 会把壳的身份改回去，
+            # 云端按程序分组的看板就串（2026-12-18 实测踩到）。
+            return True
         if base:
             _base = base
         if cache_dir:
@@ -542,13 +597,13 @@ def install(base='', cache_dir='', version='', build_id='', provider='', role='m
         if provider:
             _provider = provider
         _role = role or 'main'
+        _cfg_loaded = False          # 换了 base/cache 让配置重新按新目录读
+        _cfg_key = None
         # 同一数据目录可能有两个进程（如壁纸 GUI + 守护）：队列/预览/状态一律带角色后缀，
         # 否则会互相覆盖、丢错误。开关与能力文件是只读缓存，可共享。
         _QUEUE_NAME = '上报队列-%s.jsonl' % _role
         _PREVIEW_NAME = '上报预览-%s.json' % _role
         _STATUS_NAME = '上报状态-%s.json' % _role
-        if _hooks_installed:
-            return True
         _hooks_installed = True
         _started_at = time.time()
         _session_id = hashlib.sha1(os.urandom(16)).hexdigest()[:12]
@@ -667,8 +722,10 @@ def _detect_last_crash():
         return            # 那个进程还在跑，标记不是"没收尾"，是同一个目录里另一个进程写的
     boot = _boot_ts()
     if boot and ts < boot - 5:
-        report('上次关机未收尾', base=_base, cache_dir=_cache_dir,
-               version=d.get('version') or _version, kind='session', severity='info')
+        # 【2026-12-18 改】「被关机/重启带走」不再上报：这条只说明电脑关了，
+        # 不含任何程序缺陷，却每开机一次各程序各一条（全库同类噪声数百条）。
+        # 保留下面两条：有崩溃线索的 fatal「上次异常退出」、无线索的 warning
+        # 「上次未正常收尾」——后者可能正是崩溃没抓到栈的场景，还留着查。
         return
     crumbs = d.get('breadcrumbs')
     global _breadcrumbs
@@ -683,8 +740,12 @@ def _detect_last_crash():
 
 
 def _excepthook(exc_type, exc, tb):
-    global _crashed
+    global _crashed, _last_exc_desc
     _crashed = True
+    try:
+        _last_exc_desc = '%s: %s' % (exc_type.__name__, str(exc)[:80])
+    except Exception:
+        pass
     try:
         report('未捕获异常', exc=exc, kind='crash', severity='fatal')
         _write_marker(clean=False)
@@ -695,9 +756,43 @@ def _excepthook(exc_type, exc, tb):
         _orig_excepthook(exc_type, exc, tb)
 
 
+_CONN_ERRNOS = frozenset((32, 33, 104, 10053, 10054, 10058, 10061))
+
+
+def _is_conn_noise(exc) -> bool:
+    """连接被对端断掉属于常态，不是缺陷。
+
+    2026-12-18：云端一条 fatal「线程未捕获异常」OSError，栈落在
+    http.server 的 handle_one_request / socketserver 的 finish_request ——
+    浏览器取消请求、用户关掉页面、代理重置连接都会走到这里。
+    这类异常不可复现、没有修复价值，报上来只会淹没真故障。
+    """
+    if isinstance(exc, ConnectionError):      # ConnectionReset/Aborted/BrokenPipe
+        return True
+    if isinstance(exc, OSError):
+        for v in (getattr(exc, 'errno', None), getattr(exc, 'winerror', None)):
+            try:
+                if v is not None and int(v) in _CONN_ERRNOS:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def _thread_hook(args):
-    global _crashed
+    global _crashed, _last_exc_desc
+    if _is_conn_noise(getattr(args, 'exc_value', None)):
+        if _orig_thread_hook:                  # 原处理器照跑（控制台仍有 traceback）
+            _orig_thread_hook(args)
+        return
     _crashed = True
+    try:
+        _last_exc_desc = 'thread %s: %s: %s' % (
+            getattr(args.thread, 'name', '?'),
+            getattr(args.exc_type, '__name__', '?'),
+            str(args.exc_value)[:60])
+    except Exception:
+        pass
     try:
         report('线程未捕获异常', exc=args.exc_value, kind='crash', severity='fatal')
     except Exception:
@@ -766,8 +861,17 @@ def _flush(budget=4.0):
 def _on_exit():
     global _stopping
     try:
-        report('退出:异常' if _crashed else '退出:正常', base=_base, cache_dir=_cache_dir,
-               kind='session', severity='fatal' if _crashed else 'info')
+        # 【2026-12-18 改】正常退出不再上报「退出:正常」。
+        # 每开关一次程序就一条 session/info，全库 1800 条噪声全是它，把真 bug 淹了；
+        # 而它不含任何诊断信息（无栈、无异常、无退出码）。
+        # 真崩溃已由 _excepthook / _thread_hook 单报 fatal，这里只在「本进程崩过」
+        # 时补一条收尾回执，级别降到 warning（崩溃本身已有 fatal，别把同一次事故
+        # 算两遍崩溃率），并把最后那个异常压进 breadcrumbs 末尾，方便对上号。
+        if _crashed:
+            if _last_exc_desc:
+                _breadcrumbs.append('crashed:' + _last_exc_desc)
+            report('退出:异常', base=_base, cache_dir=_cache_dir,
+                   kind='session', severity='warning')
         _write_marker(clean=True)
         _flush(4.0)
     except Exception:
