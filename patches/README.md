@@ -31,3 +31,8 @@ python F:\AgentWorkspace\tools\热更打包.py --app live --seq 5 ^
 ```
 一次写完 `patches\` 与 `docs\patches\` 两份、自动签名并自验（同一份字节，不用手抄）。
 私钥是二进制 32 字节（`F:\AgentWorkspace\secrets\raw\live-iptv-ed25519.key`），打包器已兼容二进制与十六进制两种格式。
+**seq=5（2026-12-18）· EPG 抓取失败的诊断与容错**
+- 现象：`EPG 抓取失败(界面显示 —，不影响其它功能): syntax error: line 1, column 0`，12-18 仍在报。
+- 根因：`_epg_parse` 把响应直接丢给 ElementTree，而这句话只在「内容根本不是 XML」时出现（源站 404/403 文本、JSON 报错体、挑战页）；deflate 压缩也没解。用户只看到含糊的 syntax error，分不清是源站挂了还是地址填错。
+- 改动：`_epg_fetch` 增加 deflate/zlib 解压，检查 Content-Type 与首个非空白字节，非 XML 时直接抛「源站返回的不是节目单 XML（Content-Type: …，开头：…）」；`_epg_parse` 剥 BOM/NUL/空白，解析失败带前 160 字预览，根元素不是 `<tv>` 时报「不是 XMLTV（根元素 <html>）」。失败兜底不变：仍回落内置央视节目单，界面照常有节目。
+- 实测：Not Found / 空内容 / gzip / deflate / 带 BOM / HTML 挑战页 / 正常 XML 七种输入逐一验过；`EPG 抓取失败`与`内置节目单抓取失败`上报 0 次，`所有地址均失败`等真故障仍上报。

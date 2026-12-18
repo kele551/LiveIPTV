@@ -4527,7 +4527,20 @@ def _epg_parse(raw):
     返回 (progs, by_name)；progs 按开始时间升序，方便"找当前节目"。"""
     import xml.etree.ElementTree as ET
     progs, by_name = {}, {}
-    root = ET.fromstring(raw)
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", "replace")
+    raw = raw.lstrip(b"\xef\xbb\xbf \t\r\n\x00")     # BOM / 前导空白 / NUL，先剥掉再解析
+    if not raw:
+        raise ValueError("节目单内容为空")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        # 带上开头 160 字，一眼能看出是 HTML 挑战页还是被截断的 XML
+        preview = raw[:160].decode("utf-8", "replace").replace("\r", " ").replace("\n", " ")
+        raise ValueError("节目单 XML 解析失败（%s；开头：%s）" % (e, preview)) from e
+    if root.tag != "tv":
+        # HTML 挑战页 / RSS / 其它 XML：能解析但不是节目单，说明白是哪个根元素
+        raise ValueError("返回内容不是 XMLTV（根元素 <%s>，Content-Type 记在抓取日志里）" % root.tag)
     for el in root:
         if el.tag == "channel":
             cid = (el.get("id") or "").strip()
@@ -4558,14 +4571,34 @@ def _epg_parse(raw):
 
 
 def _epg_fetch(url, timeout=20):
-    req = urllib.request.Request(url, headers=dict(UA, **{"Accept-Encoding": "gzip"}))
+    req = urllib.request.Request(url, headers=dict(UA, **{"Accept-Encoding": "gzip, deflate"}))
     with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as r:
+        ctype = str(r.headers.get("Content-Type") or "")
         raw = r.read(EPG_MAX_BYTES + 1)
     if len(raw) > EPG_MAX_BYTES:
         raise ValueError("节目单超过 %d MB，已跳过" % (EPG_MAX_BYTES // 1048576))
     if raw[:2] == b"\x1f\x8b":      # gzip：.gz 文件、服务器压过的，都按文件魔数判
         import gzip
         raw = gzip.decompress(raw)
+    elif raw[:1] == b"\x78":        # zlib/deflate：有的 CDN 不看 Accept-Encoding 直接压
+        import zlib
+        for _wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                raw = zlib.decompress(raw, _wbits)
+                break
+            except zlib.error:
+                continue
+    # 2026-12-18：「syntax error: line 1, column 0」只有一个来源 —— 内容根本不是 XML，
+    # 而是源站的 404/403 文本、JSON 报错体或挑战页。在这里把话说明白，
+    # 别让 ElementTree 那句含糊的 syntax error 糊过去（用户报的就是这句）。
+    head = raw[:200]
+    body = head.lstrip(b"\xef\xbb\xbf \t\r\n\x00")
+    if not body:
+        raise ValueError("源站返回空内容（Content-Type: %s）" % (ctype or "未知"))
+    if not body.startswith(b"<"):
+        preview = head.decode("utf-8", "replace").replace("\r", " ").replace("\n", " ")[:120]
+        raise ValueError("源站返回的不是节目单 XML（Content-Type: %s，开头：%s）"
+                         % (ctype or "未知", preview))
     return raw
 
 
