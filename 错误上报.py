@@ -46,7 +46,11 @@ _PROJECT = 'live-iptv'     # 本副本归属：健康数据库技能
 _FIELDS_V1 = ('project', 'report_id', 'event', 'exc_type', 'stack_tail',
               'version', 'build_id', 'provider', 'day')
 _FIELDS_V2 = _FIELDS_V1 + ('fingerprint', 'kind', 'severity', 'session_id',
-                           'os', 'arch', 'breadcrumbs')
+                           'os', 'arch', 'breadcrumbs',
+                           # 2026-12-19 设备/环境快照：哪台机、什么系统、缺哪个运行时
+                           'device', 'host', 'os_name', 'ps_ver', 'dotnet',
+                           'webview2', 'screen', 'tz', 'ui_lang', 'admin',
+                           'boot_s', 'proxy')
 
 # 脱敏正则：命中即替换为占位，绝不外发原文
 _RE_URL = re.compile(r'https?://[^\s\'"<>]+', re.I)
@@ -360,6 +364,233 @@ def _enqueue(row, delay=0):
     _ensure_worker()
 
 
+_device_cache = ''          # 本机匿名指纹（见 _device_id）
+_host_cache = ''            # 机器名
+_os_cache = ''              # 系统一句话
+_env_cache = None           # 环境快照，见 _env_facts()
+
+
+def _device_id():
+    """本机匿名指纹：机器名 + 系统 MachineGuid 加盐取 hash，只发 12 位十六进制。
+
+    分发给多人后靠它把上报按设备分开，同时不暴露机器名/用户名原文（2026-12-19）。
+    """
+    global _device_cache
+    if _device_cache:
+        return _device_cache
+    parts = []
+    try:
+        parts.append(platform.node() or '')
+    except Exception:
+        pass
+    try:
+        if platform.system() == 'Windows':
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r'SOFTWARE\Microsoft\Cryptography') as k:
+                parts.append(str(winreg.QueryValueEx(k, 'MachineGuid')[0]))
+        else:
+            for f in ('/etc/machine-id', '/var/lib/dbus/machine-id'):
+                try:
+                    with open(f, 'r', encoding='utf-8', errors='replace') as fh:
+                        v = fh.read().strip()
+                    if v:
+                        parts.append(v)
+                        break
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    raw = 'bw-err-v1|' + '|'.join(p for p in parts if p)
+    _device_cache = hashlib.sha256(raw.encode('utf-8', 'replace')).hexdigest()[:12]
+    return _device_cache
+
+
+def _host_name():
+    """机器名：COMPUTERNAME / gethostname。用于认出是哪台机器在报，不含用户名。"""
+    global _host_cache
+    if _host_cache:
+        return _host_cache
+    v = ''
+    try:
+        v = os.environ.get('COMPUTERNAME') or os.environ.get('HOSTNAME') or ''
+    except Exception:
+        pass
+    if not v:
+        try:
+            v = platform.node() or ''
+        except Exception:
+            pass
+    _host_cache = ' '.join(str(v).split())[:32]
+    return _host_cache
+
+
+def _os_name():
+    """系统一句话：Windows 取 ProductName + DisplayVersion + Build（Win11 按 build 纠正名字），
+    Linux 取 /etc/os-release 的 PRETTY_NAME。只有版本信息，不含用户名或许可证。"""
+    global _os_cache
+    if _os_cache:
+        return _os_cache
+    v = ''
+    try:
+        if platform.system() == 'Windows':
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r'SOFTWARE\Microsoft\Windows NT\CurrentVersion') as k:
+                def _q(n):
+                    try:
+                        return str(winreg.QueryValueEx(k, n)[0])
+                    except Exception:
+                        return ''
+                name = _q('ProductName')
+                disp = _q('DisplayVersion')
+                build = _q('CurrentBuildNumber')
+            if build.isdigit() and int(build) >= 22000 and name.startswith('Windows 10'):
+                name = 'Windows 11' + name[len('Windows 10'):]
+            v = ' '.join(p for p in (name, disp) if p)
+            if build:
+                v += ' (%s)' % build
+        elif platform.system() == 'Linux':
+            for f in ('/etc/os-release', '/usr/lib/os-release'):
+                try:
+                    with open(f, 'r', encoding='utf-8', errors='replace') as fh:
+                        for line in fh:
+                            if line.startswith('PRETTY_NAME='):
+                                v = line.split('=', 1)[1].strip().strip('"')
+                                break
+                    if v:
+                        break
+                except Exception:
+                    continue
+        else:
+            v = platform.platform()
+    except Exception:
+        pass
+    if not v:
+        try:
+            v = platform.platform()
+        except Exception:
+            v = ''
+    _os_cache = ' '.join(str(v).split())[:64]
+    return _os_cache
+
+
+def _env_facts():
+    """一次算清的运行环境（进程内缓存）。
+
+    一张上报单要能直接回答：哪台机器、什么系统、有没有 WebView2 / .NET、
+    屏幕多大、什么语言时区、是不是管理员、开机多久、系统有没有挂代理。
+    只读本机注册表和系统 API，每一项都单独 try，任何一项失败都不影响上报。
+    """
+    global _env_cache
+    if _env_cache is not None:
+        return _env_cache
+    f = {'host': _host_name(), 'os_name': _os_name(), 'ps_ver': '', 'dotnet': '',
+         'webview2': '', 'screen': '', 'tz': '', 'ui_lang': '', 'admin': '',
+         'boot_s': 0, 'proxy': ''}
+    if platform.system() == 'Windows':
+        try:
+            import winreg
+
+            def _r(root, path, name):
+                try:
+                    with winreg.OpenKey(root, path, 0, winreg.KEY_READ) as k:
+                        return winreg.QueryValueEx(k, name)[0]
+                except Exception:
+                    return None
+
+            psv = _r(winreg.HKEY_LOCAL_MACHINE,
+                     r'SOFTWARE\Microsoft\PowerShell\3\PowerShellEngine', 'PowerShellVersion')
+            if psv:
+                f['ps_ver'] = str(psv)[:16]
+            rel = _r(winreg.HKEY_LOCAL_MACHINE,
+                     r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full', 'Release')
+            if isinstance(rel, int):
+                if rel >= 533320:
+                    v = '4.8.1'
+                elif rel >= 528040:
+                    v = '4.8'
+                elif rel >= 461808:
+                    v = '4.7.2'
+                elif rel >= 461308:
+                    v = '4.7.1'
+                elif rel >= 460798:
+                    v = '4.7'
+                elif rel >= 394802:
+                    v = '4.6.2'
+                else:
+                    v = '4.6-'
+                f['dotnet'] = v
+            wv = None
+            for rk, pth in (
+                (winreg.HKEY_LOCAL_MACHINE,
+                 r'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'),
+                (winreg.HKEY_LOCAL_MACHINE,
+                 r'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'),
+                (winreg.HKEY_CURRENT_USER,
+                 r'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}')):
+                wv = _r(rk, pth, 'pv')
+                if wv:
+                    break
+            f['webview2'] = str(wv)[:24] if wv else 'none'
+            tzn = _r(winreg.HKEY_LOCAL_MACHINE,
+                     r'SYSTEM\CurrentControlSet\Control\TimeZoneInformation', 'TimeZoneKeyName')
+            if tzn:
+                f['tz'] = str(tzn)[:40]
+            pe = _r(winreg.HKEY_CURRENT_USER,
+                    r'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxyEnable')
+            psvr = _r(winreg.HKEY_CURRENT_USER,
+                      r'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxyServer')
+            if pe == 1:
+                f['proxy'] = str(psvr)[:40] if psvr else 'on'
+            else:
+                f['proxy'] = 'off'
+        except Exception:
+            pass
+        try:
+            import ctypes
+        except Exception:
+            ctypes = None
+        if ctypes is not None:
+            try:
+                u = ctypes.windll.user32
+                f['screen'] = '%dx%d' % (u.GetSystemMetrics(0), u.GetSystemMetrics(1))
+                try:
+                    dpi = ctypes.windll.shcore.GetDpiForSystem()
+                except Exception:
+                    dpi = u.GetDpiForSystem()
+                if dpi:
+                    f['screen'] += '@%d%%' % int(round(dpi * 100.0 / 96))
+            except Exception:
+                pass
+            try:
+                f['admin'] = '1' if ctypes.windll.shell32.IsUserAnAdmin() else '0'
+            except Exception:
+                pass
+            try:
+                f['boot_s'] = int(ctypes.windll.kernel32.GetTickCount64() // 1000)
+            except Exception:
+                pass
+            try:
+                lid = int(ctypes.windll.kernel32.GetUserDefaultUILanguage()) & 0xFFFF
+                f['ui_lang'] = {0x0804: 'zh-CN', 0x0409: 'en-US', 0x0404: 'zh-TW',
+                                0x0411: 'ja-JP', 0x0412: 'ko-KR'}.get(lid, '%04X' % lid)
+            except Exception:
+                pass
+    else:
+        try:
+            with open('/proc/uptime', 'r') as fh:
+                f['boot_s'] = int(float(fh.read().split()[0]))
+        except Exception:
+            pass
+        try:
+            f['tz'] = (time.tzname[0] if time.tzname else '')[:40]
+        except Exception:
+            pass
+    _env_cache = f
+    return f
+
+
 def _send(row):
     """发一条。返回 (ok, msg, 缺列)。缺列说明服务端还是 v1 结构。"""
     cfg = _load(_base, _cache_dir)
@@ -559,6 +790,8 @@ def report(event, exc=None, base='', cache_dir='', version='', build_id='',
             'arch': (platform.machine() or '').lower()[:16],
             'breadcrumbs': _breadcrumb_str(),
         }
+        row['device'] = _device_id()
+        row.update(_env_facts())
         keep = _FIELDS_V1 if _schema_v2 is False else _FIELDS_V2
         row = {k: v for k, v in row.items() if k in keep}
         with _lock:
