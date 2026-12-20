@@ -521,7 +521,10 @@ _LOG_LOCK = threading.Lock()
 
 def log(msg):
     line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except OSError:
+        pass
     try:
         if LOG_PATH.exists() and LOG_PATH.stat().st_size > 2 * 1024 * 1024:
             old = LOG_PATH.with_suffix(".old.log")

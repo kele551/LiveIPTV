@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "LIVE直播源.py")
 WANT_METHOD = ("guard_verdict", "compute_stats")
 # 节目单一条链：归一化台名 -> 认领键 -> 解析 -> 挑此刻在播的 -> 抓一次/读缓存
-WANT_FN = ("_epg_norm", "_epg_name_keys", "_epg_hhmm", "_epg_ts", "_epg_parse",
+WANT_FN = ("log", "_epg_norm", "_epg_name_keys", "_epg_hhmm", "_epg_ts", "_epg_parse",
            "_epg_pick", "epg_now",
            "cctv_epg_day", "cctv_epg_days", "cctv_epg_strip_jsonp", "cctv_epg_int",
            "cctv_epg_keys", "cctv_epg_live_title", "cctv_epg_parse",
@@ -125,6 +125,17 @@ def grab():
     ns["_BAD_HOSTS"] = None
     ns["BAD_HOST_PATH"] = Path(os.path.join(tempfile.mkdtemp(prefix="live_badhost_"),
                                             "bad_hosts.json"))
+    # log() 也会被被测函数（如 mark_bad_host）调到：给齐日志落盘与上报的最小桩
+    ns["_LOG_LOCK"] = threading.Lock()
+    ns["LOG_PATH"] = Path(os.path.join(tempfile.mkdtemp(prefix="live_log_"), "live.log"))
+    ns["_ERR_WORDS"] = ()
+    ns["_REPORT_SKIP_WORDS"] = ()
+    ns["_REPORT_SKIP_PREFIX"] = ("@@",)
+    ns["_REPORT_SILENT_PREFIX"] = ("@@",)
+    ns["_REPORT_SILENT_SUBSTR"] = ()
+    ns["_report_allowed"] = lambda s: False
+    ns["_rlog_log"] = lambda *a, **k: None
+    ns["_maybe_report"] = lambda *a, **k: None
     return ns
 
 
@@ -912,7 +923,8 @@ def main():
           'Popen([str(target), "--after-update"]' in msrc, True)
     check("新进程会先等旧进程把端口放掉",
           "if args.after_update:" in msrc and "已是最新或未配置更新地址" in msrc, True)
-    check("放回新包失败时把旧 exe 改回来", "os.rename(old, target)" in msrc, True)
+    check("放回新包失败时把旧 exe 改回来",
+          "os.replace(old, target)" in re.sub(r"\s+", " ", msrc), True)
     check("启动时清理 .old/.new 残留", "_clean_stale_exe()" in msrc, True)
     check("拉起新进程时清掉 _PYI* 环境变量(否则新实例卡在启动早期)",
           "env=_child_env()" in msrc and 'not k.startswith("_PYI")' in msrc, True)
@@ -955,11 +967,11 @@ def main():
             def __getattr__(self, k):
                 return getattr(self.real, k)
 
-            def rename(self, a, b):
+            def replace(self, a, b):
                 self.n += 1
                 if self.n == 2:
                     raise OSError("模拟放回失败")
-                return self.real.rename(a, b)
+                return self.real.replace(a, b)
 
         io.open(newp, "wb").write(b"NEW-EXE-BYTES-2")
         io.open(tgt, "wb").write(b"OLD-EXE-BYTES-2")
@@ -976,6 +988,38 @@ def main():
         for k in ("_PYI_PARENT_PROCESS_LEVEL",):
             os.environ.pop(k, None)
         os.environ.update(saved)
+
+    # ---------- 2026-12-20 控制台被关后 log() 不得因 print 抛 OSError 崩线程 ----------
+    import builtins as _bi
+    ldir = tempfile.mkdtemp(prefix="logtest-")
+    ns["LOG_PATH"] = Path(os.path.join(ldir, "live.log"))
+    ns["_ERR_WORDS"] = ()
+    ns["_REPORT_SKIP_WORDS"] = ()
+    ns["_REPORT_SKIP_PREFIX"] = ("@@",)
+    ns["_REPORT_SILENT_PREFIX"] = ("@@",)
+    ns["_REPORT_SILENT_SUBSTR"] = ()
+    ns["_report_allowed"] = lambda s: False
+    ns["_rlog_log"] = lambda *a, **k: None
+    ns["_maybe_report"] = lambda *a, **k: None
+    _real_print = _bi.print
+
+    def _boom_print(*a, **k):
+        raise OSError(22, "Invalid argument")
+
+    _bi.print = _boom_print
+    try:
+        _raised = None
+        try:
+            ns["log"]("控制台已关闭测试")
+        except Exception as _e:             # noqa: BLE001
+            _raised = _e
+    finally:
+        _bi.print = _real_print
+    check("控制台关闭(OSError 22)时 log 不抛异常", _raised, None)
+    check("控制台关闭时日志仍落到文件",
+          ns["LOG_PATH"].exists() and "控制台已关闭测试" in ns["LOG_PATH"].read_text(encoding="utf-8"),
+          True)
+    shutil.rmtree(ldir, ignore_errors=True)
 
     print("-" * 70)
     if fails:
