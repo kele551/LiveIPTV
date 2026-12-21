@@ -903,6 +903,14 @@ def zh_name(name):
 JUNK_RE = re.compile(r"(?i)(《|》|\bdj\b|相声|小品|评书|有声书|歌曲|情歌|舞曲|助眠|白噪音|asmr|"
                      r"回放|录播|vtuber|虚拟主播|鬼畜|解说|混剪|合集|雨声|纯音乐|轻音乐)")
 
+# 购物台不是"内容频道"：打开就是循环卖货，等同广告线路。
+# 实测只靠 JUNK_RE + CCSH 白名单挡不住（名单里还留着"山东居家购物"），单列一条。
+# 白名单(curated)里的购物台同样拦，跟 filter_junk 开关一起生效。
+# 2026-12-21 审核补：快乐购/好易购等品牌名不含"购物"二字，逐个列名才拦得住。
+SHOP_RE = re.compile(r"(?i)(购物|商城|优惠|促销|抢购|拼团|旗舰|专营|直销|居家购|电视购|"
+                     r"好物|带货|秒杀|快乐购|开心购|好易购|优购物|家有购|宜和购|风尚购|"
+                     r"好享购|央广购|中视购|环球购|家家购|天天购|乐家购|美家购)")
+
 
 # ---------------------------------------------------------------- 电视台白名单
 # 关键词过滤只能挡住"DJ/相声"这类明显的，挡不住影视切片和网络直播间
@@ -1009,6 +1017,8 @@ def keep_entry(e, cfg):
     if e["tag"].startswith("epg_") and not CJK_RE.search(e["name"]):
         return False
     if cfg.get("filter_junk", True) and JUNK_RE.search(e["name"]):
+        return False
+    if cfg.get("filter_junk", True) and SHOP_RE.search(e["name"]):
         return False
     if (cfg.get("only_tv", True) and TV_NAMES and e.get("tag") != "curated"
             and not is_tv(e["name"])):
