@@ -7783,29 +7783,42 @@ def check_self_update(cfg, force=False):
         errs = []
         # 用户点「检查更新」最多等 45 秒：来源再多也不许无限转圈
         deadline = time.time() + 45
-        for attempt in range(3):
-            if raw is not None or time.time() > deadline:
+        # 2026-12-22 修：原来每个源固定 12 秒、两轮，raw 在国内一直超时，45 秒里只够试到第 1 个源，
+        # 后面 gh-proxy / ghfast / jsDelivr 三个镜像全没轮到 —— 日志里就是「1 次尝试都失败」，
+        # 等于镜像白写了。改成按剩余时间切片：单源最多 8 秒（清单、签名各占一半），
+        # 保证头 3 个源都能被摸到，全断时也能在上报里看到每个源各自的错。
+        for attempt in range(2):
+            if raw is not None:
                 break
-            for b in bases:
-                if time.time() > deadline:
+            for idx, b in enumerate(bases):
+                remain = deadline - time.time()
+                if remain <= 6:
+                    errs.append("剩余时间不足（试到第 %d 个源）" % (idx + 1))
                     break
+                left = max(1, len(bases) - idx)
+                per = max(4.0, min(8.0, remain / float(min(left, 3))))
                 sep = "&" if "?" in b else "?"
                 bust = "%st=%d" % (sep, int(time.time() * 1000) + attempt)
+                host = b.split("//", 1)[1].split("/", 1)[0]
                 try:
-                    _raw = _fetch_bytes(b + bust, 12)
-                    _sig = _fetch_bytes(b + ".sig" + bust, 12)   # 64 字节二进制或十六进制文本都吃
+                    _raw = _fetch_bytes(b + bust, per)
                 except Exception as e:
-                    errs.append("%s(%s)" % (b.split("//")[-1].split("/")[0], e))
+                    errs.append("%s(清单:%s)" % (host, e))
+                    continue
+                try:
+                    _sig = _fetch_bytes(b + ".sig" + bust, per)   # 64 字节二进制或十六进制文本都吃
+                except Exception as e:
+                    errs.append("%s(签名:%s)" % (host, e))
                     continue
                 try:
                     _data = json.loads(_raw.decode("utf-8", "ignore"))
                 except Exception:
-                    errs.append("%s(清单不是合法 JSON)" % b.split("//")[-1].split("/")[0])
+                    errs.append("%s(清单不是合法 JSON)" % host)
                     continue
                 if not cfg.get("require_sig", True) or _verify_manifest(_raw, _sig):
                     raw, sig, data = _raw, _sig, _data
                     break
-                errs.append("%s(清单与签名不配套)" % b.split("//")[-1].split("/")[0])
+                errs.append("%s(清单与签名不配套)" % host)
                 if attempt >= 1:
                     log("升级源签名校验未通过(CDN 可能还没刷新)，换个来源再试")
         if raw is None or data is None:
