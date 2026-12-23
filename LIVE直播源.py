@@ -7709,6 +7709,32 @@ def _fetch_bytes(url, timeout=15):
         return r.read()
 
 
+def _fetch_deadline(url, secs):
+    """带上限取字节：DNS/连接阶段卡住也不许超过 secs 秒（2026-12-23 加，seq=11）。
+
+    urlopen 的 timeout 只管单次 socket 操作，域名解析或连接排队卡住时，一次调用能拖
+    30 秒以上；升级检查因此被第一个源吃满 45 秒预算，后面几个镜像一个都摸不到。
+    这里用一次性守护线程 + join(secs) 做硬墙钟：超时就把那个线程丢下不管，调用方
+    立刻换下一个源（线程是 daemon，不会拖住进程退出）。
+    """
+    box = {}
+
+    def work():
+        try:
+            box["v"] = _fetch_bytes(url, secs)
+        except Exception as e:          # noqa: BLE001 —— 原样抛给调用方分类
+            box["e"] = e
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(secs)
+    if t.is_alive():
+        raise TimeoutError("硬超时 %.1fs" % secs)
+    if "e" in box:
+        raise box["e"]
+    return box.get("v", b"")
+
+
 def _verify_manifest(raw, sig):
     """Ed25519 验签：raw=version.json 原始字节；sig 可以是 64 字节二进制，也可以是十六进制文本。"""
     try:
@@ -7792,21 +7818,27 @@ def check_self_update(cfg, force=False):
                 break
             for idx, b in enumerate(bases):
                 remain = deadline - time.time()
-                if remain <= 6:
+                if remain <= 3:
                     errs.append("剩余时间不足（试到第 %d 个源）" % (idx + 1))
                     break
-                left = max(1, len(bases) - idx)
-                per = max(4.0, min(8.0, remain / float(min(left, 3))))
+                # 2026-12-23 修（热更 seq=11）：上一版按剩余时间均分，看着能摸到 3 个源，
+                # 但 urlopen 的 timeout 只管单次读写，DNS/连接排队卡住时一次调用能拖 30 秒
+                # 以上，45 秒还是被第一个源吃光——现场就是「1 次尝试都失败」，镜像一个没轮到。
+                # 现在每个源都有硬墙钟上限：单源最多 6 秒（清单 3.5s + 签名 2.5s），
+                # 超了立刻丢下换下一个源，保证 gh-proxy / ghfast / jsDelivr 至少都被摸一次。
+                cap = min(6.0, max(3.0, remain - 3.0))
+                mcap = max(1.5, min(3.5, cap * 0.6))
+                scap = max(1.0, min(2.5, cap - mcap))
                 sep = "&" if "?" in b else "?"
                 bust = "%st=%d" % (sep, int(time.time() * 1000) + attempt)
                 host = b.split("//", 1)[1].split("/", 1)[0]
                 try:
-                    _raw = _fetch_bytes(b + bust, per)
+                    _raw = _fetch_deadline(b + bust, mcap)
                 except Exception as e:
                     errs.append("%s(清单:%s)" % (host, e))
                     continue
                 try:
-                    _sig = _fetch_bytes(b + ".sig" + bust, per)   # 64 字节二进制或十六进制文本都吃
+                    _sig = _fetch_deadline(b + ".sig" + bust, scap)   # 64 字节二进制或十六进制文本都吃
                 except Exception as e:
                     errs.append("%s(签名:%s)" % (host, e))
                     continue
