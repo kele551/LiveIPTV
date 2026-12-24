@@ -3,7 +3,7 @@
 本文件给 AI 助手读：改动前先看这里，别凭记忆猜参数。
 项目规则以 `F:\AgentWorkspace\AGENTS.md` 与 `rules\` 为准。
 
-<!-- UI:TOKENS:START sha256=76f940f528fa7368 page=2b01ef3805e3 -->
+<!-- UI:TOKENS:START sha256=ce5a5aeb94b0c90f page=d064ec37968d -->
 ## 设计令牌索引（`tools/ui_index.py` 生成，别手改）
 
 - 出处：`_page.html` 里的 `:root`（暗色档）与 `[data-theme="light"]`（亮色档），**只改这里**
@@ -19,7 +19,7 @@
 | `--accent-ink` | `#230407` | `#fff` | `#230407` | `#fff` |
 | `--bg-1` | `#1c2027` | `#e9edf4` | `#1c2027` | `#e9edf4` |
 | `--card-2` | `#262d37` | `#f7f9fc` | `#262d37` | `#f7f9fc` |
-| `--danger` | `#f2555a` | `#d13438` | `#f2555a` | `#d13438` |
+| `--danger` | `#ff6b70` | `#d13438` | `#ff6b70` | `#d13438` |
 | `--font` | `"Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Segoe UI",system-ui,sans-serif` | - | `"Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Segoe UI",system-ui,sans-serif` | - |
 | `--fs-body` | `13px` | - | `13px` | - |
 | `--fs-h` | `14px` | - | `14px` | - |
@@ -37,7 +37,7 @@
 | `--shadow-1` | `0 1px 0 rgba(0,0,0,.18)` | `0 1px 0 rgba(16,30,54,.04)` | `0 1px 0 rgba(0,0,0,.18)` | `0 1px 0 rgba(16,30,54,.04)` |
 | `--shadow-2` | `0 14px 40px rgba(0,0,0,.45)` | `0 18px 40px rgba(20,34,60,.14)` | `0 14px 40px rgba(0,0,0,.45)` | `0 18px 40px rgba(20,34,60,.14)` |
 | `--txt` | `#e7ebf1` | `#17202b` | `#e7ebf1` | `#17202b` |
-| `--txt-2` | `#a3aebe` | `#4a5563` | `#a3aebe` | `#4a5563` |
-| `--txt-3` | `#76818f` | `#7b8794` | `#76818f` | `#7b8794` |
+| `--txt-2` | `#a3aebe` | `#5b6675` | `#a3aebe` | `#5b6675` |
+| `--txt-3` | `#8b95a3` | `#8a96a5` | `#8b95a3` | `#8a96a5` |
 | `--warn` | `#f0b429` | `#a86f00` | `#f0b429` | `#a86f00` |
 <!-- UI:TOKENS:END -->
