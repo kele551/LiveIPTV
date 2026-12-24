@@ -1,0 +1,6 @@
+{
+  "pages": ["_page.html"],
+  "mirrors": [
+    {"file": "LIVE直播源.py", "kind": "css-text"}
+  ]
+}
