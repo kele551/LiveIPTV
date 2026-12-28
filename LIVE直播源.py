@@ -8150,6 +8150,58 @@ def apply_self_update(info, args):
                 pass
         return False
 
+# ============ 【2026-12-28 稳定性】启动期契约自检 ============
+# 坏目录/坏端口/坏缓存在启动那一刻就写日志说清，而不是等用户点了播放才失败。
+# 只读 + 一个探针文件，绝不抛异常、不拦启动。
+def _contract_port(port):
+    p = int(port)
+    if p == 0 or 1 <= p <= 65535:
+        return p
+    raise ValueError("port=%r 不在 1-65535" % (port,))
+
+
+def _contract_cache():
+    if not CACHE_PATH.exists():
+        return "无频道缓存"
+    d = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+    if not isinstance(d, (list, dict)):
+        raise ValueError("channels.json 结构不对")
+    return "ok"
+
+
+def _contract_logo_dir():
+    LOGO_DIR.mkdir(parents=True, exist_ok=True)     # 缺了就建（只是一级目录，不影响启动）
+    return "ok"
+
+
+def startup_contract(cfg):
+    """启动期契约自检（只写日志）；返回警告列表 [(项, 原因, 影响)]。"""
+    checks = (("数据目录可写", _contract_probe_base, None, "配置/缓存/收藏写不进去"),
+              ("端口配置", _contract_port, cfg.get("port", 0), "HTTP 服务可能起不来"),
+              ("频道缓存", _contract_cache, None, "首屏空列表，得等一轮重抓"),
+              ("台标目录", _contract_logo_dir, None, "台标不显示(不影响播放)"))
+    passed, warns = 0, []
+    for name, fn, arg, hint in checks:
+        try:
+            fn(arg) if arg is not None else fn()
+        except Exception as e:                      # noqa: BLE001
+            warns.append((name, "%s: %s" % (type(e).__name__, e), hint))
+        else:
+            passed += 1
+    log("启动契约自检: 通过 %d 项%s" % (
+        passed, ("，警告 %d 项" % len(warns)) if warns else ""))
+    for name, detail, hint in warns:
+        log("启动契约自检[警告] %s — %s；影响: %s" % (name, detail, hint))
+    return warns
+
+
+def _contract_probe_base():
+    probe = BASE / (".contract_probe_%d" % os.getpid())
+    probe.write_text("ok", encoding="utf-8")
+    probe.unlink()
+    return str(BASE)
+
+
 def main():
     global _SERVER
     ap = argparse.ArgumentParser(description=APP_NAME)
@@ -8169,6 +8221,7 @@ def main():
     if args.port:
         cfg["port"] = args.port
     save_cfg(cfg)
+    startup_contract(cfg)
 
     # 单实例：控制台已经开着时，先把网页调出来，不重复起进程（计划任务 --once 不受影响）
     if not args.once:
