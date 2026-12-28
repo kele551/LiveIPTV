@@ -1,0 +1,12 @@
+{
+  "cc_max_function": 99,
+  "cc_hot_count": 85,
+  "cc_avg": 7.78,
+  "dup_pct": 0.11,
+  "dead_items": 6,
+  "psa_warnings": 0,
+  "arch_cycles": 0,
+  "phantom_deps": 1,
+  "smells_warn": 369,
+  "ruff_findings": 9
+}

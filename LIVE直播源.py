@@ -41,6 +41,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 import urllib.request
 import webbrowser
@@ -1073,8 +1074,8 @@ def _load_bad_hosts():
 def _save_bad_hosts():
     try:
         BAD_HOST_PATH.write_text(json.dumps(_load_bad_hosts(), ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+    except OSError as e:
+        log("黑名单域名没写进去(下次启动又会去探这些死站): %s" % e)
 
 
 def _host_banned(host):
@@ -1598,6 +1599,50 @@ def parse_ts_video(data):
     return _VIDEO_STREAM_TYPES.get(stream_type, ""), 0, 0
 
 
+def _pick_master_variant(text):
+    """主清单(#EXT-X-STREAM-INF)里挑最高码率那一档。返回 (变体相对地址, 该档分辨率高)；没有主清单返回 ("", 0)。
+
+    2026-12-28 从 probe_stream 里提出来：纯文本解析、可单测，也把"协议识别"从探测大函数里分离。
+    """
+    cands = []
+    for attrs, seg in re.findall(r"#EXT-X-STREAM-INF:([^\n]*)\n([^\r\n#]+)", text):
+        bwm = re.search(r"BANDWIDTH=(\d+)", attrs)
+        resm = re.search(r"RESOLUTION=(\d+)x(\d+)", attrs)
+        cands.append((int(bwm.group(1)) if bwm else 0, seg.strip(),
+                      int(resm.group(2)) if resm else 0))
+    if not cands:
+        return "", 0
+    _, seg, res_h = max(cands, key=lambda v: v[0])
+    return seg, res_h
+
+
+def _first_segment(text, base):
+    """清单里第一条真正可播的分片。返回 (分片地址, 该分片时长秒)；找不到返回 ("", 0.0)。
+
+    分片地址几乎都带查询串(stream.m3u8?uid=…、live_1.ts?key=…)，判后缀前必须去掉 ? 后面。
+    2026-12-28 从 probe_stream 的局部函数提成模块级：纯函数、可单测。
+    """
+    dur = 0.0
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("#EXTINF:"):
+            try:
+                dur = float(s[8:].split(",")[0].strip())
+            except Exception:
+                dur = 0.0
+            continue
+        if s.startswith("#"):
+            continue
+        pure = s.split("?", 1)[0].split("#", 1)[0].lower()
+        if pure.endswith((".ts", ".m4s", ".flv", ".mp4", ".aac", ".m3u8", ".mp3")):
+            return urljoin(base, s), dur
+        if s.startswith(("http://", "https://", "rtmp://", "rtsp://")):
+            return urljoin(base, s), dur
+    return "", 0.0
+
+
 def probe_stream(e, timeout, budget=1.5, max_bytes=2621440, want_res=True):  # noqa: C901
     """一次连接同时判断：能不能连、是不是真流、能不能拉出画面、真实码率、分辨率。
 
@@ -1640,29 +1685,6 @@ def probe_stream(e, timeout, budget=1.5, max_bytes=2621440, want_res=True):  # n
                 except Exception:
                     pass
 
-        def first_segment(text, base):
-            """返回 (分片地址, 该分片时长秒)。分片地址几乎都带查询串
-            (stream.m3u8?uid=…、live_1.ts?key=…)，必须去掉 ?后面再判后缀。"""
-            dur = 0.0
-            for ln in text.splitlines():
-                s = ln.strip()
-                if not s:
-                    continue
-                if s.startswith("#EXTINF:"):
-                    try:
-                        dur = float(s[8:].split(",")[0].strip())
-                    except Exception:
-                        dur = 0.0
-                    continue
-                if s.startswith("#"):
-                    continue
-                pure = s.split("?", 1)[0].split("#", 1)[0].lower()
-                if pure.endswith((".ts", ".m4s", ".flv", ".mp4", ".aac", ".m3u8", ".mp3")):
-                    return urljoin(base, s), dur
-                if s.startswith(("http://", "https://", "rtmp://", "rtsp://")):
-                    return urljoin(base, s), dur
-            return "", 0.0
-
         res_h = 0
         seg_dur = 0.0
         seg_len = 0
@@ -1673,15 +1695,9 @@ def probe_stream(e, timeout, budget=1.5, max_bytes=2621440, want_res=True):  # n
             low = text[:2048].lower()
             if "<html" in low or "<!doctype" in low:
                 return False, ttfb, "返回网页(非直播流)", 0.0, 0, 0.0
-            cands = []
-            for attrs, seg in re.findall(r"#EXT-X-STREAM-INF:([^\n]*)\n([^\r\n#]+)", text):
-                bwm = re.search(r"BANDWIDTH=(\d+)", attrs)
-                resm = re.search(r"RESOLUTION=(\d+)x(\d+)", attrs)
-                cands.append((int(bwm.group(1)) if bwm else 0, seg.strip(),
-                              int(resm.group(2)) if resm else 0))
-            if cands:
+            seg, res_h = _pick_master_variant(text)
+            if seg:
                 # 主清单：取最高码率那一档，再进它的变体清单找分片
-                _, seg, res_h = max(cands, key=lambda v: v[0])
                 vurl = urljoin(url, seg)
                 vresp = _open(vurl, timeout)
                 if _is_fake_target(vresp.geturl() or vurl):
@@ -1690,11 +1706,11 @@ def probe_stream(e, timeout, budget=1.5, max_bytes=2621440, want_res=True):  # n
                 vtext = read_text(vresp)
                 media_text = vtext
                 mediatxt, base_url = vtext, (vresp.geturl() or vurl)
-                target, seg_dur = first_segment(vtext, base_url)
+                target, seg_dur = _first_segment(vtext, base_url)
             else:
                 media_text = text
                 mediatxt, base_url = text, (resp.geturl() or url)
-                target, seg_dur = first_segment(text, base_url)
+                target, seg_dur = _first_segment(text, base_url)
             # 真直播的清单永远不会有 EXT-X-ENDLIST；带这个标记又很短的，基本都是
             # 广告占位/循环录播(换了台标也放同一条片子)，直接判掉
             if "#EXT-X-ENDLIST" in (media_text or "").upper():
@@ -2276,8 +2292,8 @@ def _load_logo_cache():
 def _save_logo_cache():
     try:
         LOGO_CACHE_PATH.write_text(json.dumps(_LOGO_CACHE, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+    except OSError as e:
+        log("台标缓存没写进去(下次启动要重下台标): %s" % e)
 
 def _png_pixels(data, ncol=32):
     """极简 PNG 解码：只认 8 位的灰/RGB/调色板/RGBA(台标库实际就这几种)，
@@ -2926,7 +2942,7 @@ _TRAD_S2T = {
     "区": "區", "园": "園", "书": "書", "学": "學", "汉": "漢", "语": "語", "说": "說",
     "读": "讀", "讲": "講", "带": "帶", "时": "時", "间": "間", "钟": "鐘", "点": "點",
     "号": "號", "毕": "畢", "兴": "興", "举": "舉", "办": "辦", "际": "際", "陆": "陸",
-    "岛": "島", "峡": "峽", "湾": "灣", "视": "視", "众": "眾", "亿": "億", "价": "價",
+    "岛": "島", "峡": "峽", "众": "眾", "亿": "億", "价": "價",
     "传": "傳", "侨": "僑", "俩": "倆", "仓": "倉", "伞": "傘", "伦": "倫", "伟": "偉",
     # 2026-11-02 补的 26 字：拿 iptv-org 数据库里 CN/HK/TW/MO 全部台名(1,859 个写法)
     # 和内置公开表的台名逐字对过繁简，这些是原表漏掉、且不存在"一字对多个简体"歧义的。
@@ -3237,8 +3253,8 @@ def _load_bad_urls():
 def _save_bad_urls():
     try:
         BAD_URL_PATH.write_text(json.dumps(_load_bad_urls(), ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+    except OSError as e:
+        log("坏地址缓存没写进去(下次启动会重新探这些地址): %s" % e)
 
 
 def mark_bad_url(url):
@@ -3265,8 +3281,8 @@ def _load_host_state():
 def _save_host_state(st):
     try:
         HOST_STATE_PATH.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+    except OSError as e:
+        log("站点状态没写进去(拉黑记录重启后会丢，死站会再被探一次): %s" % e)
 
 
 # ---------------------------------------------------------------- 更新器
@@ -7683,7 +7699,7 @@ def pick_folder():
             env["LIVE_PICK_INIT"] = str(Path(load_cfg()["output_path"]).parent)
         except Exception:
             pass
-        r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps],
+        r = subprocess.run([r"F:\Harness\tools\PowerShell\7\pwsh.exe", "-NoProfile", "-STA", "-Command", ps],
                            capture_output=True, timeout=240, env=env,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         out = r.stdout.decode("utf-8", "ignore").strip()

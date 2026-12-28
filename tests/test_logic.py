@@ -23,7 +23,7 @@ import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "LIVE直播源.py")
 WANT_METHOD = ("guard_verdict", "compute_stats")
@@ -46,7 +46,9 @@ WANT_FN = ("log", "_epg_norm", "_epg_name_keys", "_epg_hhmm", "_epg_ts", "_epg_p
            # 2026-11-09：推广域名黑名单匹配（精确 + 子域）
            "_blocked_host",
            # 2026-11-15：实测到网页/占位页就自动拉黑整站（黑名单不够用时兜底）
-           "_bad_note", "_load_bad_hosts", "_save_bad_hosts", "_host_banned", "mark_bad_host")
+           "_bad_note", "_load_bad_hosts", "_save_bad_hosts", "_host_banned", "mark_bad_host",
+           # 2026-12-28 探测辅助（从 probe_stream 提出，可单测）
+           "_pick_master_variant", "_first_segment")
 # 函数体里会引用的模块级常量（不摘就会 NameError，摘了等于把"改了哪个数字"也测进去）
 WANT_CONST = ("_EPG_NOISE", "CHANNEL_ALIAS", "CEPG_TTL", "CEPG_RETRY", "CEPG_ROLL",
               "CEPG_URL", "CEPG_CHANNELS", "CEPG_ALIAS",
@@ -122,6 +124,7 @@ def grab():
                                               "builtin_epg_cache.json"))
     # 2026-11-15：自动拉黑整站那一套 —— urlparse 和"拉黑名单"的状态由测试给，落到临时目录
     ns["urlparse"] = urlparse
+    ns["urljoin"] = urljoin
     ns["_BAD_HOSTS"] = None
     ns["BAD_HOST_PATH"] = Path(os.path.join(tempfile.mkdtemp(prefix="live_badhost_"),
                                             "bad_hosts.json"))
@@ -1020,6 +1023,25 @@ def main():
           ns["LOG_PATH"].exists() and "控制台已关闭测试" in ns["LOG_PATH"].read_text(encoding="utf-8"),
           True)
     shutil.rmtree(ldir, ignore_errors=True)
+
+    print("-" * 70)
+    print("探测辅助（2026-12-28 从 probe_stream 提出）：主清单挑档 + 首分片解析")
+    pick = ns["_pick_master_variant"]
+    firstseg = ns["_first_segment"]
+    master = (
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720\nv720.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\nv1080.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1600x900\nv900.m3u8\n"
+    )
+    check("主清单挑最高码率那档", pick(master), ("v1080.m3u8", 1080))
+    check("不是主清单返回空", pick("#EXTM3U\n#EXTINF:4,\nseg1.ts\n"), ("", 0))
+    media = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:4.0,\nseg1.ts?token=abc\n#EXTINF:4.0,\nseg2.ts\n"
+    check("首分片带查询串仍认后缀", firstseg(media, "http://h/live/index.m3u8"),
+          ("http://h/live/seg1.ts?token=abc", 4.0))
+    check("找不到分片返回空", firstseg("#EXTM3U\n#EXT-X-ENDLIST\n", "http://h/x.m3u8"), ("", 0.0))
+    check("绝对地址原样返回", firstseg("#EXTINF:6,\nhttps://cdn/x.ts\n", "http://h/x.m3u8"),
+          ("https://cdn/x.ts", 6.0))
 
     print("-" * 70)
     if fails:
