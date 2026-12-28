@@ -475,6 +475,58 @@ def _os_name():
     return _os_cache
 
 
+def _pwsh_ver():
+    """读本机 PowerShell 7 的文件版本（不启动进程）。5.1 已停用，不回退。
+
+    解析顺序与 rules\05 §4.18.1 一致：MWA_PWSH → 程序旁的 pwsh → 本机工具位
+    → 官方安装位 → PATH 上的 pwsh。都取不到返回空串（上报单里 ps_ver 留空），
+    绝不回退去读 5.1 的注册表 —— 那样报上去等于说"还在用 5.1"。
+    """
+    import shutil as _sh
+    try:
+        _here = os.path.dirname(os.path.abspath(__file__))
+    except NameError:                     # exec / 非常规加载时没有 __file__，退到 argv[0] 目录
+        _here = os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else ''
+    _cands = []
+    if os.environ.get('MWA_PWSH'):
+        _cands.append(os.environ['MWA_PWSH'].strip('"'))
+    _cands += [os.path.join(_here, 'pwsh', 'pwsh.exe'),
+               os.path.join(_here, 'PowerShell', '7', 'pwsh.exe'),
+               r'F:\Harness\tools\PowerShell\7\pwsh.exe']
+    if os.environ.get('ProgramFiles'):
+        _cands.append(os.path.join(os.environ['ProgramFiles'], 'PowerShell', '7', 'pwsh.exe'))
+    for _cand in _cands + ['pwsh.exe']:
+        try:
+            _p = _cand if os.path.sep in _cand else (_sh.which(_cand) or '')
+            if not _p or not os.path.isfile(_p):
+                continue
+            import ctypes
+            from ctypes import wintypes
+            _v = ctypes.WinDLL('version')
+            _v.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+            _v.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+            _size = _v.GetFileVersionInfoSizeW(_p, None)
+            if not _size:
+                continue
+            _buf = ctypes.create_string_buffer(_size)
+            _v.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+            if not _v.GetFileVersionInfoW(_p, 0, _size, _buf):
+                continue
+            _ptr = ctypes.c_void_p()
+            _ln = wintypes.UINT()
+            _v.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                          ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
+            if not _v.VerQueryValueW(_buf, '\\', ctypes.byref(_ptr), ctypes.byref(_ln)):
+                continue
+            _raw = ctypes.string_at(_ptr, 16)
+            _ms = int.from_bytes(_raw[8:12], 'little')
+            _ls = int.from_bytes(_raw[12:16], 'little')
+            return '%d.%d.%d' % (_ms >> 16, _ms & 0xFFFF, _ls >> 16)
+        except Exception:
+            continue
+    return ''
+
+
 def _env_facts():
     """一次算清的运行环境（进程内缓存）。
 
@@ -499,10 +551,10 @@ def _env_facts():
                 except Exception:
                     return None
 
-            psv = _r(winreg.HKEY_LOCAL_MACHINE,
-                     r'SOFTWARE\Microsoft\PowerShell\3\PowerShellEngine', 'PowerShellVersion')
-            if psv:
-                f['ps_ver'] = str(psv)[:16]
+            # 2026-12-28（rules\05 §4.18.1）：ps_ver 报实际执行器 PowerShell 7。
+            # 原来读 PowerShell\3\PowerShellEngine\PowerShellVersion，那条路恒返回 5.1 —— 等于
+            # 在反馈单里宣称"还在跑 5.1"。已删除，不保留回退。
+            f['ps_ver'] = _pwsh_ver()
             rel = _r(winreg.HKEY_LOCAL_MACHINE,
                      r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full', 'Release')
             if isinstance(rel, int):
