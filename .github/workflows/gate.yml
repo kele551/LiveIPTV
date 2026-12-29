@@ -1,0 +1,37 @@
+name: 推前闸门
+# 判据单一真源：kele551/ms-wallpaper-assistant 的 tools/gate_ci.py（main）
+# 本文件只是薄壳，9 个仓库共用同一份判据，改判据只改那一份。
+#
+# 【为什么不跑仓库里的 gate_ci.py】那是不可信来源 —— 提 PR 的人可以顺手把判据改成永远通过。
+# 一条 required check 只有在「别人改不了产出它的那段逻辑」时才可信，所以一律从受保护的 main 取。
+# 代价：main 上的判据被改，所有仓库的闸门跟着变 —— 这正是要开分支保护的原因。
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: 推前闸门
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 取判据（从受保护的 main，不取本次推送里的）
+        run: |
+          curl -fsSL \
+            https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/tools/gate_ci.py \
+            -o "$RUNNER_TEMP/gate_ci.py"
+          echo "判据 $(sha256sum "$RUNNER_TEMP/gate_ci.py" | cut -c1-16)…"
+
+      - name: 扫
+        run: python "$RUNNER_TEMP/gate_ci.py" .
