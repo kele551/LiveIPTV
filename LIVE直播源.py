@@ -7699,7 +7699,14 @@ def pick_folder():
             env["LIVE_PICK_INIT"] = str(Path(load_cfg()["output_path"]).parent)
         except Exception:
             pass
-        r = subprocess.run([r"F:\Harness\tools\PowerShell\7\pwsh.exe", "-NoProfile", "-STA", "-Command", ps],
+        _pwsh = os.environ.get('MWA_PWSH') or shutil.which('pwsh.exe') or shutil.which('pwsh') or ''
+        if not _pwsh and os.environ.get('ProgramFiles'):
+            _c = os.path.join(os.environ['ProgramFiles'], 'PowerShell', '7', 'pwsh.exe')
+            if os.path.isfile(_c): _pwsh = _c
+        if not _pwsh:
+            log("文件夹选择框失败: 找不到 PowerShell 7")
+            return ""
+        r = subprocess.run([_pwsh, "-NoProfile", "-STA", "-Command", ps],
                            capture_output=True, timeout=240, env=env,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         out = r.stdout.decode("utf-8", "ignore").strip()

@@ -491,8 +491,7 @@ def _pwsh_ver():
     if os.environ.get('MWA_PWSH'):
         _cands.append(os.environ['MWA_PWSH'].strip('"'))
     _cands += [os.path.join(_here, 'pwsh', 'pwsh.exe'),
-               os.path.join(_here, 'PowerShell', '7', 'pwsh.exe'),
-               r'F:\Harness\tools\PowerShell\7\pwsh.exe']
+               os.path.join(_here, 'PowerShell', '7', 'pwsh.exe')]
     if os.environ.get('ProgramFiles'):
         _cands.append(os.path.join(os.environ['ProgramFiles'], 'PowerShell', '7', 'pwsh.exe'))
     for _cand in _cands + ['pwsh.exe']:
