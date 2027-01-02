@@ -116,7 +116,7 @@ def fetch(url, timeout=SOCK_TMO, tries=3, headers=None, token=None, deadline=Non
 
 def gh_token():
     """本机 gh.exe 登录态里的令牌（可选）。没有就匿名跑，匿名也能取公开仓库附件。"""
-    for exe in (os.environ.get('LIVE_GH'), r'F:\Harness\toolchain\gh\bin\gh.exe', 'gh'):
+    for exe in (os.environ.get('LIVE_GH'), r'F:\AgentWorkspace\toolchain\gh\bin\gh.exe', 'gh'):
         if not exe:
             continue
         try:
